@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#101b2d">
+<title>Driver - Delivery</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; font-family: Arial, sans-serif; color: #182230; background: #f3f6fb; }
+button { border: 0; border-radius: 12px; padding: 14px 10px; font: bold 15px Arial; cursor: pointer; }
+button:disabled { opacity: .5; }
+.screen { max-width: 520px; margin: auto; padding: 24px 16px; }
+.screen h1 { font-size: 22px; margin: 0 0 6px; }
+.muted { color: #667085; font-size: 13px; line-height: 1.5; }
+.error { color: #b42318; font-size: 14px; min-height: 20px; margin: 10px 0; }
+#pin { width: 100%; padding: 14px; font-size: 20px; text-align: center;
+    border: 1px solid #d7deea; border-radius: 12px; margin-top: 16px; }
+.blue { background: #1769e0; color: #fff; }
+.green { background: #12834f; color: #fff; }
+.light { background: #eaf1ff; color: #1555b7; }
+.wide { width: 100%; margin-top: 10px; }
+.pick { display: block; width: 100%; text-align: left; background: #fff; margin-top: 10px;
+    border-left: 7px solid; border-radius: 12px; box-shadow: 0 2px 8px #14213a14; }
+.pick span { display: block; font-weight: normal; font-size: 13px; color: #667085; margin-top: 4px; }
+
+#dash { height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
+#top { background: #101b2d; color: #fff; padding: 10px 14px; display: flex;
+    justify-content: space-between; align-items: center; gap: 10px; }
+#top b { font-size: 16px; }
+#top small { display: block; color: #b9c6d8; margin-top: 2px; }
+#top button { background: #26364f; color: #fff; padding: 10px 14px; font-size: 13px; }
+#notice { background: #fff3d6; color: #805500; font-size: 13px; padding: 7px 14px; }
+#mapBox { flex: 1; position: relative; min-height: 0; }
+#map { position: absolute; inset: 0; z-index: 1; }
+#follow { position: absolute; right: 12px; bottom: 26px; z-index: 2; background: #fff;
+    box-shadow: 0 1px 6px #0005; padding: 11px 13px; }
+#card { background: #fff; padding: 12px 14px 16px; box-shadow: 0 -3px 12px #14213a1f; z-index: 2; }
+#eta { color: #12834f; font-weight: bold; font-size: 16px; margin: 6px 0 4px; }
+.row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
+#list { position: absolute; inset: 0; z-index: 3; background: #f3f6fb; overflow: auto; padding: 10px; }
+.stop { background: #fff; border-radius: 12px; padding: 11px; margin-bottom: 8px; }
+.stop.done { background: #eaf8f0; }
+.stop.skipped { opacity: .65; }
+.stop .row button { padding: 10px; font-size: 13px; }
+.num { width: 26px; height: 26px; border-radius: 50%; color: #fff; border: 2px solid #fff;
+    display: grid; place-items: center; font: bold 11px Arial; box-shadow: 0 1px 5px #0007; }
+.drop { width: 30px; height: 30px; border-radius: 50% 50% 0 50%; transform: rotate(45deg);
+    border: 2px solid #fff; box-shadow: 0 1px 5px #0007; display: grid; place-items: center; }
+.drop span { transform: rotate(-45deg); color: #fff; font: bold 13px Arial; }
+.drop.next { box-shadow: 0 0 0 4px #12a15055, 0 1px 5px #0007; }
+#address { background: #1b1f27; color: #fff; padding: 11px 14px; line-height: 1.4; }
+#address b { font-size: 17px; }
+#address div { font-size: 14px; color: #d5dae3; }
+.me { width: 20px; height: 20px; border-radius: 50%; background: #2478e8;
+    border: 3px solid #fff; box-shadow: 0 0 0 7px #2478e833, 0 1px 5px #0007; }
+</style>
+</head>
+<body>
+
+<div class="screen" id="login" hidden>
+    <h1>🚚 Driver Login</h1>
+    <div class="muted">Godown se mila PIN dalein.</div>
+    <form id="loginForm">
+        <input id="pin" type="password" inputmode="numeric" autocomplete="off" placeholder="PIN">
+        <button class="blue wide" id="loginBtn">Kholo</button>
+    </form>
+    <div class="error" id="loginError"></div>
+</div>
+
+<div class="screen" id="choose" hidden>
+    <h1>Aap kaunse driver hain?</h1>
+    <div class="muted" id="planInfo"></div>
+    <div class="error" id="chooseError"></div>
+    <div id="picks"></div>
+    <button class="light wide" id="reloadBtn">↻ Dobara dekho</button>
+</div>
+
+<div id="dash" hidden>
+    <div id="top">
+        <div><b id="who"></b><small id="progress"></small></div>
+        <button id="listBtn">📋 List</button>
+    </div>
+    <div id="address"></div>
+    <div id="notice" hidden></div>
+    <div id="mapBox">
+        <div id="map"></div>
+        <button id="follow">📍</button>
+        <div id="list" hidden></div>
+    </div>
+    <div id="card"></div>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="config.js"></script>
+<script src="driver.js"></script>
+</body>
+</html>

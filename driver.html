@@ -2,98 +2,132 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#101b2d">
-<title>Driver - Delivery</title>
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#14213d">
+<meta name="robots" content="noindex">
+<title>Delivery</title>
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.2/dist/maplibre-gl.css">
 <style>
-* { box-sizing: border-box; }
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 [hidden] { display: none !important; }
-body { margin: 0; font-family: Arial, sans-serif; color: #182230; background: #f3f6fb; }
-button { border: 0; border-radius: 12px; padding: 14px 10px; font: bold 15px Arial; cursor: pointer; }
+body { margin: 0; color: #172033; background: #f5f7fb;
+    font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; }
+button, input { font: inherit; color: inherit; }
+button { border: 0; cursor: pointer; }
 button:disabled { opacity: .5; }
-.screen { max-width: 520px; margin: auto; padding: 24px 16px; }
-.screen h1 { font-size: 22px; margin: 0 0 6px; }
-.muted { color: #667085; font-size: 13px; line-height: 1.5; }
-.error { color: #b42318; font-size: 14px; min-height: 20px; margin: 10px 0; }
-#pin { width: 100%; padding: 14px; font-size: 20px; text-align: center;
-    border: 1px solid #d7deea; border-radius: 12px; margin-top: 16px; }
-.blue { background: #1769e0; color: #fff; }
-.green { background: #12834f; color: #fff; }
-.light { background: #eaf1ff; color: #1555b7; }
-.wide { width: 100%; margin-top: 10px; }
-.pick { display: block; width: 100%; text-align: left; background: #fff; margin-top: 10px;
-    border-left: 7px solid; border-radius: 12px; box-shadow: 0 2px 8px #14213a14; }
-.pick span { display: block; font-weight: normal; font-size: 13px; color: #667085; margin-top: 4px; }
+.muted { color: #68738a; font-size: 14px; }
+.btn { width: 100%; padding: 15px 12px; border-radius: 14px; font-weight: 700; font-size: 16px;
+    background: #e9effb; color: #1a4fae; }
+.blue { background: #1b66e5; color: #fff; }
+.green { background: #128a52; color: #fff; }
+.red { background: #fde6e3; color: #a32617; }
 
-#dash { height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
-#top { background: #101b2d; color: #fff; padding: 10px 14px; display: flex;
-    justify-content: space-between; align-items: center; gap: 10px; }
-#top b { font-size: 16px; }
-#top small { display: block; color: #b9c6d8; margin-top: 2px; }
-#top button { background: #26364f; color: #fff; padding: 10px 14px; font-size: 13px; }
-#notice { background: #fff3d6; color: #805500; font-size: 13px; padding: 7px 14px; }
-#mapBox { flex: 1; position: relative; min-height: 0; }
-#map { position: absolute; inset: 0; z-index: 1; }
-#follow { position: absolute; right: 12px; bottom: 26px; z-index: 2; background: #fff;
-    box-shadow: 0 1px 6px #0005; padding: 11px 13px; }
-#card { background: #fff; padding: 12px 14px 16px; box-shadow: 0 -3px 12px #14213a1f; z-index: 2; }
-#eta { color: #12834f; font-weight: bold; font-size: 16px; margin: 6px 0 4px; }
-.row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
-#list { position: absolute; inset: 0; z-index: 3; background: #f3f6fb; overflow: auto; padding: 10px; }
-.stop { background: #fff; border-radius: 12px; padding: 11px; margin-bottom: 8px; }
-.stop.done { background: #eaf8f0; }
-.stop.skipped { opacity: .65; }
-.stop .row button { padding: 10px; font-size: 13px; }
-.num { width: 26px; height: 26px; border-radius: 50%; color: #fff; border: 2px solid #fff;
-    display: grid; place-items: center; font: bold 11px Arial; box-shadow: 0 1px 5px #0007; }
-.drop { width: 30px; height: 30px; border-radius: 50% 50% 0 50%; transform: rotate(45deg);
-    border: 2px solid #fff; box-shadow: 0 1px 5px #0007; display: grid; place-items: center; }
-.drop span { transform: rotate(-45deg); color: #fff; font: bold 13px Arial; }
-.drop.next { box-shadow: 0 0 0 4px #12a15055, 0 1px 5px #0007; }
-#address { background: #1b1f27; color: #fff; padding: 11px 14px; line-height: 1.4; }
-#address b { font-size: 17px; }
-#address div { font-size: 14px; color: #d5dae3; }
-.me { width: 20px; height: 20px; border-radius: 50%; background: #2478e8;
-    border: 3px solid #fff; box-shadow: 0 0 0 7px #2478e833, 0 1px 5px #0007; }
+.center { min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; padding: 22px; background: #14213d; }
+.box { background: #fff; border-radius: 20px; padding: 28px 22px; width: 100%; max-width: 360px; text-align: center; }
+.box h1 { font-size: 23px; margin: 8px 0 4px; }
+.box .emoji { font-size: 44px; line-height: 1; }
+#pin { width: 100%; margin: 20px 0 12px; padding: 14px; border: 1px solid #d3d9e5; border-radius: 14px;
+    text-align: center; font-size: 26px; letter-spacing: 8px; }
+.error { color: #c5301f; min-height: 22px; margin-top: 10px; }
+.facts { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 18px 0; }
+.facts div { background: #f5f7fb; border-radius: 12px; padding: 12px; }
+.facts b { display: block; font-size: 22px; }
+
+#nav { position: fixed; inset: 0; display: flex; flex-direction: column; }
+#turn { background: #0f6b41; color: #fff; display: flex; align-items: center; gap: 14px;
+    padding: 12px 16px; padding-top: max(12px, env(safe-area-inset-top)); min-height: 78px; }
+#turn.lost { background: #8a5a00; }
+#turnIcon { width: 46px; height: 46px; flex: none; display: grid; place-items: center; font-size: 34px; }
+#turnIcon svg { width: 46px; height: 46px; }
+#turnDist { font-size: 23px; font-weight: 800; line-height: 1.15; }
+#turnText { font-size: 16px; }
+#notice { background: #fff1d6; color: #7a5000; padding: 8px 16px; font-size: 14px; }
+#mapBox { position: relative; flex: 1; min-height: 0; }
+#map { position: absolute; inset: 0; }
+.tools { position: absolute; right: 12px; top: 12px; display: grid; gap: 10px; z-index: 2; }
+.tools button { width: 46px; height: 46px; border-radius: 50%; background: #fff; font-size: 19px; box-shadow: 0 2px 8px #0003; }
+#recenter { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); z-index: 2; background: #1b66e5;
+    color: #fff; font-weight: 700; padding: 11px 20px; border-radius: 24px; box-shadow: 0 2px 10px #0004; }
+
+#card { background: #fff; border-radius: 20px 20px 0 0; margin-top: -16px; z-index: 3; padding: 16px;
+    padding-bottom: max(16px, env(safe-area-inset-bottom)); box-shadow: 0 -4px 18px #0002; }
+.head { display: flex; gap: 12px; align-items: flex-start; }
+.head > div { flex: 1; min-width: 0; }
+.head h2 { margin: 0; font-size: 19px; line-height: 1.25; }
+.badge { flex: none; min-width: 34px; height: 34px; border-radius: 50%; background: #128a52; color: #fff;
+    display: grid; place-items: center; font-weight: 800; }
+.round { flex: none; width: 46px; height: 46px; border-radius: 50%; background: #e9effb; font-size: 20px;
+    display: grid; place-items: center; text-decoration: none; }
+#eta { font-weight: 700; color: #0f6b41; margin: 8px 0 12px; }
+.two { display: grid; grid-template-columns: 1.3fr 1fr; gap: 10px; }
+
+.sheet { position: fixed; inset: 0; z-index: 10; background: #0f172a99; display: flex; align-items: flex-end; }
+.sheet > div { background: #fff; width: 100%; max-height: 92vh; overflow: auto; border-radius: 22px 22px 0 0; padding: 20px 16px;
+    padding-bottom: max(20px, env(safe-area-inset-bottom)); }
+.sheet h2 { margin: 0 0 4px; font-size: 20px; }
+.sheet .btn { margin-top: 10px; }
+.warn { background: #fff1d6; color: #7a5000; border-radius: 12px; padding: 10px 12px; margin-top: 10px; }
+.pay { display: grid; grid-template-columns: 90px 1fr; align-items: center; gap: 10px; margin-top: 10px; font-weight: 700; }
+.pay input { width: 100%; padding: 13px; border: 1px solid #d3d9e5; border-radius: 12px; font-size: 18px; }
+.group { margin: 16px 0 0; font-weight: 700; }
+
+#list { position: fixed; inset: 0; z-index: 8; background: #f5f7fb; overflow: auto; padding: 14px; }
+.bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+.bar h2 { margin: 0; font-size: 20px; }
+.stop { background: #fff; border-radius: 14px; padding: 13px; margin-bottom: 9px; }
+.stop .btn { padding: 10px; font-size: 14px; margin-top: 10px; }
+.tag { font-size: 13px; padding: 2px 9px; border-radius: 20px; background: #eef1f7; white-space: nowrap; }
+.tag.done { background: #e2f5eb; color: #0c6b3f; }
+.tag.skipped { background: #fff1d6; color: #7a5000; }
+.tag.cancelled { background: #fde6e3; color: #a32617; }
+
+.pin { width: 30px; height: 30px; border-radius: 50% 50% 0 50%; transform: rotate(45deg); background: #172033;
+    border: 2px solid #fff; box-shadow: 0 1px 5px #0006; display: grid; place-items: center; }
+.pin span { transform: rotate(-45deg); color: #fff; font: 800 13px system-ui, sans-serif; }
+.pin.next { background: #128a52; }
+.pin.over { background: #98a2b3; }
+.pin-wrap { padding-bottom: 6px; }
+.pin-wrap.next { z-index: 2; }
+.car { width: 46px; height: 46px; z-index: 3; }
 </style>
 </head>
 <body>
 
-<div class="screen" id="login" hidden>
-    <h1>🚚 Driver Login</h1>
-    <div class="muted">Godown se mila PIN dalein.</div>
-    <form id="loginForm">
-        <input id="pin" type="password" inputmode="numeric" autocomplete="off" placeholder="PIN">
-        <button class="blue wide" id="loginBtn">Kholo</button>
-    </form>
-    <div class="error" id="loginError"></div>
-</div>
-
-<div class="screen" id="choose" hidden>
-    <h1>Aap kaunse driver hain?</h1>
-    <div class="muted" id="planInfo"></div>
-    <div class="error" id="chooseError"></div>
-    <div id="picks"></div>
-    <button class="light wide" id="reloadBtn">↻ Dobara dekho</button>
-</div>
-
-<div id="dash" hidden>
-    <div id="top">
-        <div><b id="who"></b><small id="progress"></small></div>
-        <button id="listBtn">📋 List</button>
+<form id="login" class="center" hidden>
+    <div class="box">
+        <div class="emoji">🚚</div>
+        <h1>Delivery</h1>
+        <div class="muted">Apna 6 number ka PIN dalein</div>
+        <input id="pin" type="password" inputmode="numeric" maxlength="6" autocomplete="off" aria-label="PIN">
+        <button class="btn blue" id="loginBtn">Kholo</button>
+        <div class="error" id="loginError"></div>
     </div>
-    <div id="address"></div>
+</form>
+
+<div id="ready" class="center" hidden><div class="box" id="readyBox"></div></div>
+
+<div id="nav" hidden>
+    <div id="turn">
+        <div id="turnIcon"></div>
+        <div><div id="turnDist"></div><div id="turnText"></div></div>
+    </div>
     <div id="notice" hidden></div>
     <div id="mapBox">
         <div id="map"></div>
-        <button id="follow">📍</button>
-        <div id="list" hidden></div>
+        <div class="tools">
+            <button data-act="voice" id="voiceBtn" aria-label="Awaaz">🔊</button>
+            <button data-act="preview" aria-label="Poora route">🗺️</button>
+            <button data-act="list" aria-label="Saare stops">📋</button>
+        </div>
+        <button id="recenter" data-act="follow" hidden>📍 Wapas raste par</button>
     </div>
     <div id="card"></div>
 </div>
 
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<div id="list" hidden></div>
+<div id="sheet" class="sheet" hidden><div id="sheetBox"></div></div>
+
+<script src="https://unpkg.com/maplibre-gl@5.24.2/dist/maplibre-gl.js"></script>
 <script src="config.js"></script>
 <script src="driver.js"></script>
 </body>

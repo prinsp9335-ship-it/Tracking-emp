@@ -1,19 +1,12 @@
 /* ==========================================
-   OUTLET ROUTE
-   ROAD ROUTE + MULTI DRIVER + WHATSAPP
-   FIXED START: 28.432970, 77.079961
+   DELIVERY CONTROL (ADMIN)
+   Plan → Save → Live → Report
 ========================================== */
 
-const SHEET_ID = "1u7RN-0d34sy01gXlJjc16C-ZTOdsQPj94X9NXSWabqo";
-const SHEET_TAB = "location";
-
-const START_LOCATION = {
-    lat: 28.432970,
-    lng: 77.079961
-};
-
-const CACHE_KEY = "outlet_route_cache_v3";
-const CACHE_TIME = 60 * 1000;
+const START_LOCATION = { lat: 28.432970, lng: 77.079961 };
+const NEAR_GODOWN_KM = 0.2;
+const POLL_MS = 60 * 1000;
+const LOST_MIN = 10;            // itne minute location na aaye to alert
 
 // Road route server (free OSRM demo server, live traffic nahi hota).
 const OSRM_URL = "https://router.project-osrm.org";
@@ -22,16 +15,32 @@ const OSRM_TIMEOUT_MS = 20000;
 const TABLE_LIMIT = 100;        // server limit: ek baar mein itne points
 const ROUTE_CHUNK = 80;         // ek request mein itne points
 
-// Settings page par badal sakte hain; ye sirf shuruaati values hain.
-const SETTINGS_KEY = "outlet_route_settings_v1";
+const KEY_NAME = "outlet_route_admin_key";
+const SETTINGS_KEY = "outlet_route_settings_v2";
 const MAX_DRIVERS = 10;
 
+// Shuruaati values; Settings mein badal sakte hain
 const settings = {
     drivers: 6,      // kitne driver
     stopMin: 15,     // ek dukan par kitne minute
     speed: 40,       // gaadi ki speed km/h
-    extra: 2,        // area na toote isliye barabar hisse se kitne order zyada chalenge
-    people: []       // [{ name, phone }] sirf isi browser mein save
+    extra: 2,        // barabar hisse se kitne order zyada chalenge
+    alertMin: 20     // itni der ek hi jagah ruke to alert
+};
+
+const SETTING_FIELDS = [
+    ["drivers", "Kitne driver", 1, MAX_DRIVERS],
+    ["stopMin", "Dukan par minute", 0, 240],
+    ["speed", "Speed km/h", 5, 120],
+    ["extra", "Order zyada chalenge", 0, 100],
+    ["alertMin", "Kitne min rukne par alert", 5, 240]
+];
+
+const STATUS_TEXT = {
+    pending: "Baaki",
+    done: "Delivered",
+    skipped: "Skip",
+    cancelled: "Cancel"
 };
 
 const DRIVER_COLORS = [
@@ -40,73 +49,39 @@ const DRIVER_COLORS = [
 ];
 
 let outlets = [];
-let outletLookup = new Map();
-let allOutletData = [];
+let directory = new Map();   // Sheet ke saare outlets
+let people = [];             // [{ name, phone, pin }]
+let locations = [];          // har driver ki aakhri location
+let clockGap = 0;            // server aur is computer ki ghadi ka farak
 
-let map;
-let markerLayer;
-let routeLayer;
-let summaryBox;
-
-let currentLocation = null;
-let sheetPromise = null;
-let searchTimer = null;
-let searchToken = 0;
-let lastSearch = "";
-
-let routeToken = 0;
-let routeLoading = false;
-let optimizePending = false;
-
-let activeDriver = null;   // null = sabhi drivers
-let returnLegs = [];       // har driver ka godown wapsi ka rasta
-let lastOsrmCall = 0;
-
+let map, markerLayer, routeLayer, truckLayer;
 let outletMarkers = [];
 let labelFrame = null;
 
-// ==========================================
-// MAP INITIALIZATION
-// ==========================================
+let activeDriver = null;     // null = sabhi
+let returnLegs = [];
+let keepDrivers = false;     // outlet ka driver haath se badla gaya
+let routeToken = 0;
+let routeLoading = false;
+let optimizePending = false;
+let lastOsrmCall = 0;
 
-map = L.map("map", {
-    preferCanvas: true,
-    zoomControl: true
-}).setView([START_LOCATION.lat, START_LOCATION.lng], 12);
+// Server wale plan ka haal
+const cloud = { id: null, rev: 0, savedAt: "", dirty: false, busy: false, change: 0, error: "" };
 
-L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-    maxZoom: 19,
-    attribution: "&copy; OpenStreetMap | Routes: OSRM",
-    updateWhenIdle: true,
-    keepBuffer: 3
-}).addTo(map);
-
-routeLayer = L.layerGroup().addTo(map);
-markerLayer = L.layerGroup().addTo(map);
-
-// Map ke upar total time / distance ka box
-const summaryControl = L.control({ position: "topright" });
-
-summaryControl.onAdd = () => {
-    summaryBox = L.DomUtil.create("div");
-    summaryBox.id = "routeSummary";
-    summaryBox.style.cssText =
-        "display:none;background:#fff;color:#182230;padding:9px 12px;" +
-        "border-radius:10px;box-shadow:0 2px 8px rgba(0,0,0,.3);" +
-        "font:12px/1.5 Arial,sans-serif;width:215px;max-height:60vh;overflow:auto;";
-    L.DomEvent.disableClickPropagation(summaryBox);
-    L.DomEvent.disableScrollPropagation(summaryBox);
-    return summaryBox;
-};
-
-summaryControl.addTo(map);
+const $ = id => document.getElementById(id);
 
 // ==========================================
-// COMMON FUNCTIONS
+// COMMON
 // ==========================================
+
+let toastTimer = null;
 
 function setStatus(message) {
-    document.getElementById("status").textContent = message;
+    $("toast").textContent = message;
+    $("toast").hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { $("toast").hidden = true; }, 5000);
 }
 
 function safe(value) {
@@ -161,337 +136,19 @@ function legMin(leg) {
     return leg.km / settings.speed * 60;
 }
 
-// Ek stop tak pahunchne ka time aur distance
 function legText(o) {
-    if (!o.leg) return "Route ban raha hai...";
-
-    return `🚗 ${formatTime(legMin(o.leg))} · ${o.leg.km.toFixed(1)} km` +
-        (o.leg.approx ? " (andaaza)" : "");
+    return o.leg
+        ? `${formatTime(legMin(o.leg))} · ${o.leg.km.toFixed(1)} km` +
+            (o.leg.approx ? " (andaaza)" : "")
+        : "";
 }
-
-// ==========================================
-// GOOGLE SHEET CACHE
-// ==========================================
-
-function buildLookup(data) {
-    allOutletData = data || [];
-    outletLookup = new Map();
-
-    allOutletData.forEach(row => {
-        const id = String(row["Outlet Id"] ?? "").trim();
-        if (id) outletLookup.set(id, row);
-    });
-}
-
-function loadCache() {
-    try {
-        const cached = JSON.parse(
-            localStorage.getItem(CACHE_KEY) || "null"
-        );
-
-        if (!cached || !Array.isArray(cached.data)) return false;
-
-        buildLookup(cached.data);
-        return Date.now() - cached.savedAt < CACHE_TIME;
-
-    } catch (e) {
-        return false;
-    }
-}
-
-async function fetchSheet() {
-    const url =
-        `https://opensheet.elk.sh/${SHEET_ID}/${encodeURIComponent(SHEET_TAB)}`;
-
-    const response = await fetch(url);
-
-    if (!response.ok) {
-        throw new Error("Google Sheet data load nahi hua.");
-    }
-
-    const data = await response.json();
-
-    if (!Array.isArray(data)) {
-        throw new Error("Google Sheet data format galat hai.");
-    }
-
-    buildLookup(data);
-
-    try {
-        localStorage.setItem(
-            CACHE_KEY,
-            JSON.stringify({
-                savedAt: Date.now(),
-                data
-            })
-        );
-    } catch (e) {
-        console.warn("Browser cache save nahi hua.");
-    }
-
-    return data;
-}
-
-function refreshSheetInBackground() {
-    if (sheetPromise) return sheetPromise;
-
-    sheetPromise = fetchSheet()
-        .catch(error => {
-            console.warn("Background refresh:", error);
-        })
-        .finally(() => {
-            sheetPromise = null;
-        });
-
-    return sheetPromise;
-}
-
-async function ensureSheet() {
-    if (allOutletData.length) return allOutletData;
-
-    const fresh = loadCache();
-
-    if (allOutletData.length) {
-        if (!fresh) refreshSheetInBackground();
-        return allOutletData;
-    }
-
-    return refreshSheetInBackground();
-}
-
-// ==========================================
-// SECTION SWITCHING
-// ==========================================
-
-function showSection(sectionId, button) {
-    document.querySelectorAll(".content-section")
-        .forEach(section => section.classList.remove("active"));
-
-    document.getElementById(sectionId).classList.add("active");
-
-    document.querySelectorAll(".section-tab")
-        .forEach(tab => tab.classList.remove("active"));
-
-    button.classList.add("active");
-
-    if (sectionId === "mapSection") {
-        requestAnimationFrame(() => {
-            map.invalidateSize(false);
-            scheduleLabelPlacement();
-        });
-    }
-}
-
-// ==========================================
-// FULL SCREEN MAP
-// ==========================================
-
-function toggleFullMap() {
-    const section = document.getElementById("mapSection");
-    const button = section.querySelector(".fullscreen-btn");
-
-    const isFull = section.classList.toggle("map-fullscreen");
-
-    document.body.classList.toggle("map-is-fullscreen", isFull);
-
-    button.textContent = isFull
-        ? "✕ Close Full Screen"
-        : "⛶ Full Screen";
-
-    requestAnimationFrame(() => {
-        map.invalidateSize(false);
-        scheduleLabelPlacement();
-    });
-}
-
-// ==========================================
-// OPTIONAL GPS
-// ==========================================
-
-function getPosition() {
-    return new Promise((resolve, reject) => {
-        if (!navigator.geolocation) {
-            reject(new Error("GPS available nahi hai."));
-            return;
-        }
-
-        navigator.geolocation.getCurrentPosition(
-            position => resolve({
-                lat: position.coords.latitude,
-                lng: position.coords.longitude
-            }),
-            error => reject(new Error(
-                error.code === 1
-                    ? "Location permission allow karein."
-                    : "Current location nahi mil paayi."
-            )),
-            {
-                enableHighAccuracy: false,
-                timeout: 7000,
-                maximumAge: 60000
-            }
-        );
-    });
-}
-
-async function locateMe() {
-    setStatus("GPS location search ho rahi hai...");
-
-    try {
-        currentLocation = await getPosition();
-
-        document.getElementById("gpsLabel").textContent =
-            "GPS connected";
-
-        drawMap();
-
-        map.setView(
-            [currentLocation.lat, currentLocation.lng],
-            15
-        );
-
-        setStatus(
-            "GPS connected. Delivery starting point fixed rahega."
-        );
-
-    } catch (e) {
-        setStatus(e.message);
-    }
-}
-
-// ==========================================
-// OUTLET DATA CONVERSION
-// ==========================================
-
-function makeOutlet(row, id) {
-    // Khali cell ko 0 na maana jaye
-    const lat = parseFloat(row.Latitude);
-    const lng = parseFloat(row.Longitude);
-
-    if (
-        !Number.isFinite(lat) ||
-        !Number.isFinite(lng) ||
-        (lat === 0 && lng === 0) ||
-        Math.abs(lat) > 90 ||
-        Math.abs(lng) > 180
-    ) {
-        return null;
-    }
-
-    return {
-        id,
-        name: String(row["Outlet Name"] || "Unnamed Outlet"),
-        address: String(row.Address || ""),
-        lat,
-        lng,
-        link: String(row.Location || ""),
-        done: false,
-        skipped: false,
-        driver: 0,
-        no: 0,      // driver ki list mein number
-        leg: null   // { km, path, approx }
-    };
-}
-
-// ==========================================
-// FAST OUTLET SEARCH
-// ==========================================
-
-async function loadOutlets() {
-    const ids = parseIds();
-    const btn = document.getElementById("findBtn");
-
-    if (!ids.length) {
-        setStatus("Pehle Outlet IDs enter karein.");
-        return;
-    }
-
-    const myToken = ++searchToken;
-    const signature = ids.join(",");
-
-    lastSearch = signature;
-
-    btn.disabled = true;
-    btn.textContent = "Searching...";
-    setStatus("Outlet search ho raha hai...");
-
-    try {
-        await ensureSheet();
-
-        if (myToken !== searchToken) return;
-        if (signature !== parseIds().join(",")) return;
-
-        const found = [];
-        const missing = [];
-
-        for (const id of ids) {
-            const row = outletLookup.get(id);
-            const outlet = row ? makeOutlet(row, id) : null;
-
-            if (outlet) found.push(outlet);
-            else missing.push(id);
-        }
-
-        if (!found.length) {
-            throw new Error(
-                "Valid outlets nahi mile. Sheet mein Latitude aur Longitude check karein."
-            );
-        }
-
-        // Pehle turant pins dikhao, phir batwara aur road route
-        outlets = found;
-        returnLegs = [];
-        activeDriver = null;
-        routeLoading = true;
-
-        render();
-        drawMap(true);
-
-        buildRoute(
-            true,
-            missing.length
-                ? ` Not found/invalid: ${missing.join(", ")}`
-                : ""
-        );
-
-    } catch (error) {
-        if (myToken === searchToken) {
-            setStatus(error.message || "Search error.");
-        }
-
-    } finally {
-        if (myToken === searchToken) {
-            btn.disabled = false;
-            btn.textContent = "Find Outlets & Show Map";
-        }
-    }
-}
-
-// ==========================================
-// AUTO SEARCH ON TYPING
-// ==========================================
-
-document.getElementById("ids").addEventListener("input", () => {
-    clearTimeout(searchTimer);
-
-    const ids = parseIds();
-    if (!ids.length) return;
-
-    searchTimer = setTimeout(() => {
-        const signature = parseIds().join(",");
-
-        if (signature && signature !== lastSearch) {
-            loadOutlets();
-        }
-    }, 450);
-});
 
 // ==========================================
 // DRIVERS
 // ==========================================
 
 function driverName(d) {
-    return settings.people[d]?.name?.trim() || `Driver ${d + 1}`;
+    return people[d]?.name || `Driver ${d + 1}`;
 }
 
 function driverColor(d) {
@@ -529,12 +186,6 @@ function renumber() {
 
     lists.forEach(list => list.forEach((o, i) => { o.no = i + 1; }));
     outlets = lists.flat();
-}
-
-function selectDriver(d) {
-    activeDriver = activeDriver === d ? null : d;
-    render();
-    drawMap(true);
 }
 
 // ==========================================
@@ -821,8 +472,9 @@ async function optimizeOrder(token) {
     const points = [START_LOCATION, ...pending];
     let routes;
 
-    if (outlets.some(o => o.done)) {
-        // Maal gaadi mein ja chuka hai: driver mat badlo, sirf order sudharo
+    if (keepDrivers || outlets.some(o => o.done)) {
+        // Maal gaadi mein ja chuka hai ya driver haath se chuna hai:
+        // driver mat badlo, sirf order sudharo
         const starts = Array.from({ length: settings.drivers }, (_, d) => {
             const last = driverStops(d).filter(o => o.done).pop();
             return last ? points.push(last) - 1 : 0;
@@ -895,16 +547,10 @@ async function fetchLegs(points, token) {
 async function buildRoute(optimize, note = "") {
     const token = ++routeToken;
 
-    // Adhoora batwara naye request mein bhi pura ho
     optimizePending = optimizePending || optimize;
-
-    // Batwara badla: jab tak dobara save na karein, drivers ko purana dikhega
-    if (optimize) cloud.planId = null;
+    if (optimize) cloud.dirty = true;
     routeLoading = true;
-
-    setStatus("Drivers mein batwara aur road route ban raha hai..." + note);
-    updateSummary();
-    renderDrivers();
+    render();
 
     if (optimizePending) {
         await optimizeOrder(token);
@@ -937,13 +583,11 @@ async function buildRoute(optimize, note = "") {
     try {
         legs = targets.length ? await fetchLegs(points, token) : [];
         if (token !== routeToken) return;
-
     } catch (error) {
         if (token !== routeToken) return;
 
         console.warn("Route:", error);
         failed = true;
-
         legs = targets.map((_, i) => ({
             km: estimateKm(points[i], points[i + 1]),
             approx: true,
@@ -958,253 +602,36 @@ async function buildRoute(optimize, note = "") {
     routeLoading = false;
     optimizePending = false;
 
-    setStatus(
-        (failed
-            ? "Road route nahi mil paaya, abhi andaaze se batwara dikh raha hai. " +
-              "Dobara try karne ke liye Optimize Route dabayein."
-            : `${outlets.length} outlets ${settings.drivers} driver mein baant diye. ` +
-              "Neeche se har driver ko WhatsApp karein.") + note
-    );
+    if (failed) {
+        setStatus("Sadak ka rasta nahi mila, abhi andaaza dikh raha hai. Thodi der mein dobara baantein.");
+    } else if (note) {
+        setStatus(note);
+    }
 
     render();
     drawMap();
 }
 
-// "Optimize Route" button
-function reorderRoute() {
-    if (!outlets.length) {
-        setStatus("Pehle outlets load karein.");
-        return;
-    }
-
-    buildRoute(true);
-}
-
 // ==========================================
-// MAP PAR DRIVERS KA BOX
+// SERVER
 // ==========================================
 
-function updateSummary() {
-    if (!outlets.length) {
-        summaryBox.style.display = "none";
-        return;
-    }
+async function api(action, data = {}) {
+    if (!window.API_URL) throw new Error("config.js mein API_URL khali hai.");
 
-    summaryBox.style.display = "block";
-
-    if (routeLoading) {
-        summaryBox.innerHTML = "<b>⏳ Route ban raha hai...</b>";
-        return;
-    }
-
-    let html = `
-        <div onclick="selectDriver(null)" style="cursor:pointer;padding:3px 0;">
-            <b>${activeDriver === null ? "👥 Sabhi drivers" : "← Sabhi drivers dikhao"}</b>
-        </div>
-    `;
-
-    for (let d = 0; d < settings.drivers; d++) {
-        const s = driverStats(d);
-        const on = activeDriver === null || activeDriver === d;
-
-        html += `
-            <div onclick="selectDriver(${d})" style="
-                cursor:pointer;padding:4px 0 4px 8px;margin-top:3px;
-                border-left:5px solid ${driverColor(d)};
-                opacity:${on ? 1 : .45};">
-                <b>${safe(driverName(d))}</b> ·
-                ${s.stops.length
-                    ? `${formatTime(s.total)}<br>${s.stops.length} stops · ${s.km.toFixed(1)} km`
-                    : "koi stop baaki nahi"}
-            </div>
-        `;
-    }
-
-    summaryBox.innerHTML = html;
-}
-
-// ==========================================
-// DRIVER PANEL (SETTINGS + WHATSAPP)
-// ==========================================
-
-function saveSettings() {
-    try {
-        localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
-    } catch (e) {
-        console.warn("Settings save nahi hui.");
-    }
-}
-
-function loadSettings() {
-    try {
-        const saved = JSON.parse(
-            localStorage.getItem(SETTINGS_KEY) || "null"
-        );
-        if (!saved) return;
-
-        ["drivers", "stopMin", "speed", "extra"].forEach(key => {
-            if (Number.isFinite(saved[key])) settings[key] = saved[key];
-        });
-        if (Array.isArray(saved.people)) settings.people = saved.people;
-    } catch (e) {
-        console.warn("Settings load nahi hui.");
-    }
-}
-
-function changeSetting(key, input, min, max) {
-    const value = Math.round(Number(input.value));
-
-    if (!input.value || !(value >= min && value <= max)) {
-        input.value = settings[key];
-        setStatus(`${min} se ${max} ke beech number dalein.`);
-        return;
-    }
-
-    if (key === "drivers" && outlets.some(o => o.done)) {
-        input.value = settings[key];
-        setStatus(
-            "Delivery shuru ho chuki hai, ab drivers ki ginti nahi badal sakte."
-        );
-        return;
-    }
-
-    settings[key] = value;
-    input.value = value;
-    saveSettings();
-
-    activeDriver = null;
-    if (outlets.length) buildRoute(true);
-}
-
-function changePerson(d, field, value) {
-    settings.people[d] = { ...settings.people[d], [field]: value.trim() };
-    saveSettings();
-    updateSummary();
-}
-
-function createDriverPanel() {
-    const panel = document.createElement("section");
-    panel.className = "panel";
-
-    const field = (key, text, min, max) => `
-        <div>
-            <small>${text}</small>
-            <input type="number" min="${min}" max="${max}"
-                value="${settings[key]}" class="drv-input" data-key="${key}"
-                onchange="changeSetting('${key}', this, ${min}, ${max})">
-        </div>
-    `;
-
-    panel.innerHTML = `
-        <style>
-            .drv-grid { display:grid; grid-template-columns:repeat(2,1fr); gap:8px; }
-            .drv-input { width:100%; padding:9px; border:1px solid #d7deea;
-                border-radius:8px; font:14px Arial; }
-            .drv-card { border:1px solid #e7ebf2; border-left-width:6px;
-                border-radius:10px; padding:10px; margin-top:9px; }
-            .drv-card .drv-people { display:grid; grid-template-columns:1fr 1fr;
-                gap:6px; margin:8px 0; }
-            .drv-card .drv-buttons { display:grid;
-                grid-template-columns:2fr 1fr 1fr; gap:6px; }
-            .drv-card button { padding:9px 6px; font-size:12px; }
-        </style>
-        <label>👥 Drivers</label>
-        <div class="drv-grid">
-            ${field("drivers", "Kitne driver", 1, MAX_DRIVERS)}
-            ${field("stopMin", "Dukan par min", 0, 240)}
-            ${field("speed", "Speed km/h", 5, 120)}
-            ${field("extra", "Order zyada chalenge", 0, 100)}
-        </div>
-        <small>"Order zyada chalenge" badhane par ek area ek hi driver ke paas
-        rehta hai, par kisi ko zyada order mil sakte hain.</small>
-        <div id="cloudBox"></div>
-        <div id="driverCards"></div>
-    `;
-
-    document.querySelector(".section-tabs").before(panel);
-}
-
-function renderDrivers() {
-    renderCloud();
-
-    const box = document.getElementById("driverCards");
-
-    if (!outlets.length) {
-        box.innerHTML = "";
-        return;
-    }
-
-    if (routeLoading) {
-        box.innerHTML =
-            `<div class="status">⏳ Batwara ho raha hai...</div>`;
-        return;
-    }
-
-    box.innerHTML = Array.from({ length: settings.drivers }, (_, d) => {
-        const s = driverStats(d);
-        const person = settings.people[d] || {};
-        const off = s.stops.length ? "" : "disabled";
-
-        return `
-            <div class="drv-card" style="border-left-color:${driverColor(d)};">
-                ${s.stops.length
-                    ? `<b>${formatTime(s.total)}</b> ·
-                       ${s.stops.length} stops · ${s.km.toFixed(1)} km
-                       <br><small>Driving ${formatTime(s.driveMin)} +
-                       dukan ${formatTime(s.shopMin)}, godown wapsi ke saath</small>`
-                    : "<b>Koi stop baaki nahi</b>"}
-                <div class="drv-people">
-                    <input class="drv-input" placeholder="Driver ${d + 1} ka naam"
-                        value="${safe(person.name)}"
-                        onchange="changePerson(${d}, 'name', this.value)">
-                    <input class="drv-input" type="tel" placeholder="WhatsApp number"
-                        value="${safe(person.phone)}"
-                        onchange="changePerson(${d}, 'phone', this.value)">
-                </div>
-                <div class="drv-buttons">
-                    <button class="success" ${off}
-                        onclick="sendWhatsApp(${d})">📲 WhatsApp bhejo</button>
-                    <button class="secondary" ${off}
-                        onclick="copyText(driverMessage(${d}))">Copy</button>
-                    <button class="secondary" ${off}
-                        onclick="selectDriver(${d})">Map</button>
-                </div>
-            </div>
-        `;
-    }).join("");
-}
-
-// ==========================================
-// DRIVER WEB KE LIYE PLAN SAVE + LIVE STATUS
-// ==========================================
-
-const cloud = {
-    planId: null,    // server par jo plan hai, wahi screen par hai
-    savedAt: "",
-    marks: 0,        // purana jawab naye mark ko na mitaye
-    busy: false,
-    message: ""
-};
-
-const CLOUD_KEY = "outlet_route_admin_key";
-
-async function cloudApi(action, data = {}) {
     let json;
-
     try {
         // text/plain: Apps Script ke saath browser ko yahi chalta hai
         const response = await fetch(window.API_URL, {
             method: "POST",
             headers: { "Content-Type": "text/plain;charset=utf-8" },
             body: JSON.stringify({
-                action,
-                key: localStorage.getItem(CLOUD_KEY) || "",
-                ...data
+                action, key: localStorage.getItem(KEY_NAME) || "", ...data
             })
         });
         json = await response.json();
     } catch (e) {
-        throw new Error("Server nahi mila. Internet aur API_URL check karein.");
+        throw new Error("Server nahi mila. Internet check karein.");
     }
 
     if (!json.ok) {
@@ -1213,397 +640,844 @@ async function cloudApi(action, data = {}) {
         throw error;
     }
 
-    return json.plan;
+    return json;
 }
 
-function renderCloud() {
-    const box = document.getElementById("cloudBox");
+// ==========================================
+// LOGIN
+// ==========================================
 
-    // Password likhte waqt box dobara na bane
-    if (box.contains(document.activeElement) &&
-        document.activeElement.tagName === "INPUT") return;
+async function openApp() {
+    $("loginError").textContent = "";
+    $("loginBtn").disabled = true;
+    $("loginBtn").textContent = "Khul raha hai...";
 
-    if (!window.API_URL) {
-        box.innerHTML =
-            `<div class="status">Driver web chalu karne ke liye config.js mein API_URL dalein.</div>`;
-        return;
+    try {
+        const [list, state] = await Promise.all([api("outlets"), api("get")]);
+
+        directory = new Map(list.outlets.map(o => [o.id, o]));
+        $("login").hidden = true;
+        $("app").hidden = false;
+        if (!map) createMap();
+        map.invalidateSize(false);
+
+        usePeople(state.people);
+        if (state.plan) usePlan(state.plan, state.now);
+        render();
+        drawMap(true);
+
+    } catch (error) {
+        if (error.code === "auth") localStorage.removeItem(KEY_NAME);
+        $("loginError").textContent = error.message;
     }
 
-    const off = cloud.busy || routeLoading ? "disabled" : "";
-    const link = new URL("driver.html", location.href).href;
-    const local = ["localhost", "127.0.0.1", ""].includes(location.hostname);
+    $("loginBtn").disabled = false;
+    $("loginBtn").textContent = "Kholo";
+}
 
-    box.innerHTML = `
-        <input class="drv-input" type="password" autocomplete="off"
-            style="margin-top:10px" placeholder="Admin password (Code.gs wala)"
-            value="${safe(localStorage.getItem(CLOUD_KEY) || "")}"
-            onchange="localStorage.setItem(CLOUD_KEY, this.value.trim())">
-        <div class="actions">
-            <button class="success" ${off || (outlets.length ? "" : "disabled")}
-                onclick="savePlan()">💾 Drivers ke liye save karo</button>
-            <button class="secondary" ${off}
-                onclick="openPlan()">📂 Saved plan kholo</button>
+$("login").addEventListener("submit", event => {
+    event.preventDefault();
+    const key = $("password").value.trim();
+    if (!key) return;
+
+    localStorage.setItem(KEY_NAME, key);
+    $("password").value = "";
+
+    // Alert ke liye browser ki permission
+    if (window.Notification?.permission === "default") Notification.requestPermission();
+    openApp();
+});
+
+$("logoutBtn").addEventListener("click", () => {
+    if (cloud.dirty && outlets.length &&
+        !confirm("Badlav save nahi hue. Phir bhi logout karna hai?")) return;
+    localStorage.removeItem(KEY_NAME);
+    location.reload();
+});
+
+window.addEventListener("beforeunload", event => {
+    if (localStorage.getItem(KEY_NAME) && cloud.dirty && outlets.length) {
+        event.preventDefault();
+    }
+});
+
+// ==========================================
+// PLAN BANAO
+// ==========================================
+
+function applyStatus(o, s) {
+    o.status = s.status;
+    o.done = s.status === "done";
+    o.skipped = s.status === "skipped" || s.status === "cancelled";
+    o.reason = s.reason || "";
+    o.cash = s.cash || 0;
+    o.upi = s.upi || 0;
+    o.udhaar = s.udhaar || 0;
+    o.time = s.time || "";
+}
+
+function makeOutlet(row, driver = 0) {
+    // Khali cell ko 0 na maana jaye
+    const lat = parseFloat(row.lat);
+    const lng = parseFloat(row.lng);
+
+    if (
+        !Number.isFinite(lat) || !Number.isFinite(lng) ||
+        (lat === 0 && lng === 0) ||
+        Math.abs(lat) > 90 || Math.abs(lng) > 180
+    ) return null;
+
+    const o = {
+        id: row.id,
+        name: row.name || "Unnamed Outlet",
+        address: row.address || "",
+        phone: row.phone || "",
+        lat, lng, driver, no: 0, leg: null
+    };
+    applyStatus(o, { status: "pending", ...row });
+    return o;
+}
+
+function loadOutlets() {
+    const ids = parseIds();
+    if (!ids.length) return setStatus("Pehle Outlet IDs dalein.");
+
+    if (outlets.some(o => o.status !== "pending") && !confirm(
+        "Abhi wale plan par delivery chal rahi hai. Naya plan banana hai?"
+    )) return;
+
+    const found = [];
+    const missing = [];
+
+    ids.forEach(id => {
+        const row = directory.get(id);
+        const o = row && makeOutlet(row);
+        if (o) found.push(o);
+        else missing.push(id);
+    });
+
+    if (!found.length) {
+        return setStatus("Ye IDs Sheet mein nahi mili, ya unki location khali hai.");
+    }
+
+    outlets = found;
+    returnLegs = [];
+    locations = [];
+    activeDriver = null;
+    keepDrivers = false;
+    Object.assign(cloud, { id: null, rev: 0, dirty: true });
+    cloud.change++;
+
+    buildRoute(true, missing.length
+        ? `Ye IDs nahi mili ya inki location khali hai: ${missing.join(", ")}`
+        : `${found.length} outlets baant diye. Dekh kar Save karein.`);
+    drawMap(true);
+}
+
+$("findBtn").addEventListener("click", loadOutlets);
+
+function moveStop(id, d) {
+    const o = outlets.find(x => x.id === id);
+    if (!o) return;
+    o.driver = d;
+    keepDrivers = true;
+    buildRoute(true, `${o.name} ab ${driverName(d)} ke paas hai. Save karna na bhoolein.`);
+}
+
+// ==========================================
+// SETTINGS
+// ==========================================
+
+function loadSettings() {
+    try {
+        const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}");
+        Object.keys(settings).forEach(key => {
+            if (Number.isFinite(saved[key])) settings[key] = saved[key];
+        });
+    } catch (e) { /* shuruaati values chalengi */ }
+}
+
+function renderSettings() {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+    $("settingsBox").innerHTML = SETTING_FIELDS.map(([key, text, min, max]) => `
+        <div>
+            <small>${text}</small>
+            <input type="number" data-key="${key}" min="${min}" max="${max}"
+                value="${settings[key]}" aria-label="${text}">
         </div>
-        <div class="status">
-            ${safe(cloud.message || (
-                cloud.planId
-                    ? `🟢 Live: plan ${cloud.savedAt} ko save hua. Drivers ka status har minute aata hai.`
-                    : outlets.length
-                        ? "⚠️ Ye batwara abhi drivers ke liye save nahi hua."
-                        : "Subah ka save kiya plan yahan se khol sakte hain."
-            ))}
-            <br>Driver link: <b>${safe(link)}</b>
-            ${local ? "<br>Ye link sirf isi computer par chalega. Drivers ke liye website ko online dalein." : ""}
+    `).join("");
+}
+
+$("settingsBox").addEventListener("change", event => {
+    const key = event.target.dataset.key;
+    const [, , min, max] = SETTING_FIELDS.find(f => f[0] === key);
+    const value = Math.round(Number(event.target.value));
+    let problem = "";
+
+    if (!event.target.value || !(value >= min && value <= max)) {
+        problem = `${min} se ${max} ke beech number dalein.`;
+    } else if (key === "drivers" && outlets.some(o => o.status !== "pending")) {
+        problem = "Delivery shuru ho chuki hai, ab drivers ki ginti nahi badal sakte.";
+    }
+
+    if (problem) {
+        event.target.value = settings[key];
+        return setStatus(problem);
+    }
+
+    settings[key] = value;
+    renderSettings();
+
+    if (key === "alertMin") return render();
+
+    if (key === "drivers") {
+        activeDriver = null;
+        fillPeople();
+    }
+    if (key === "drivers" || key === "extra") keepDrivers = false;
+    if (outlets.length) buildRoute(true);
+    else render();
+});
+
+// ==========================================
+// DRIVERS KE NAAM, NUMBER, PIN
+// ==========================================
+
+function newPin() {
+    let pin;
+    do {
+        const n = crypto.getRandomValues(new Uint32Array(1))[0];
+        pin = String(100000 + n % 900000);
+    } while (people.some(p => p?.pin === pin));
+    return pin;
+}
+
+function usePeople(list) {
+    people = list || [];
+    fillPeople();
+}
+
+// Har driver ke paas PIN ho
+function fillPeople() {
+    let added = false;
+    while (people.length < settings.drivers) {
+        people.push({ name: "", phone: "", pin: newPin() });
+        added = true;
+    }
+    if (added) savePeople();
+}
+
+async function savePeople(message = "") {
+    try {
+        people = (await api("people", { people })).people;
+        if (message) setStatus(message);
+    } catch (error) {
+        setStatus("Driver ki jaankari save nahi hui: " + error.message);
+    }
+    render();
+}
+
+$("tab-people").addEventListener("change", event => {
+    const { driver, field } = event.target.dataset;
+    if (!field) return;
+
+    const value = event.target.value.trim();
+
+    if (field === "pin" && (!/^\d{6}$/.test(value) ||
+        people.some((p, i) => p.pin === value && i !== Number(driver)))) {
+        event.target.value = people[driver].pin;
+        return setStatus("PIN 6 number ka ho aur kisi doosre driver jaisa na ho.");
+    }
+
+    people[driver][field] = value;
+    savePeople("Save ho gaya.");
+});
+
+function driverLink() {
+    return new URL("driver.html", location.href).href;
+}
+
+function sendLink(d) {
+    let phone = (people[d].phone || "").replace(/\D/g, "").replace(/^0+/, "");
+    if (phone.length === 10) phone = "91" + phone;
+    if (phone && phone.length < 11) return setStatus("WhatsApp number galat hai.");
+
+    const text =
+        `🚚 ${driverName(d)}, aaj ki delivery:\n${driverLink()}\n` +
+        `PIN: ${people[d].pin}\n\n` +
+        "Link Chrome mein kholein, PIN dalein aur Location Allow karein.";
+
+    window.open(`https://wa.me/${phone}?text=${encodeURIComponent(text)}`, "_blank");
+}
+
+// ==========================================
+// SAVE + LIVE
+// ==========================================
+
+async function savePlan() {
+    if (cloud.busy || routeLoading || !outlets.length) return;
+    cloud.busy = true;
+    render();
+
+    const token = routeToken;
+    const data = {
+        baseId: cloud.id,
+        plan: {
+            start: START_LOCATION,
+            stopMin: settings.stopMin,
+            speed: settings.speed,
+            drivers: Array.from({ length: settings.drivers }, (_, d) => ({
+                name: driverName(d),
+                stops: driverStops(d).map(({ id, name, address, phone, lat, lng }) =>
+                    ({ id, name, address, phone, lat, lng }))
+            }))
+        }
+    };
+
+    try {
+        let state;
+        try {
+            state = await api("save", data);
+        } catch (error) {
+            if (error.code !== "started") throw error;
+            if (!confirm(
+                "Pichle plan par delivery shuru ho chuki hai. Naya plan save karne par " +
+                "drivers ko naya route dikhega (purana hisaab History mein rahega). Save karein?"
+            )) throw new Error("Save nahi kiya.");
+            state = await api("save", { ...data, force: true });
+        }
+
+        cloud.id = state.plan.id;
+        cloud.rev = state.plan.rev;
+        cloud.savedAt = state.plan.savedAt;
+        cloud.error = "";
+        cloud.dirty = token !== routeToken;
+        setStatus("✅ Save ho gaya. Drivers ko ab ye route dikhega.");
+    } catch (error) {
+        setStatus("❌ " + error.message);
+    }
+
+    cloud.busy = false;
+    render();
+}
+
+// Server ka poora plan screen par lao
+function usePlan(plan, now) {
+    clockGap = now - Date.now();
+    settings.drivers = plan.drivers.length;
+    settings.stopMin = plan.stopMin;
+    settings.speed = plan.speed;
+    renderSettings();
+    fillPeople();
+
+    outlets = plan.drivers.flatMap((driver, d) =>
+        driver.stops.map(s => makeOutlet(s, d)).filter(Boolean));
+    locations = plan.drivers.map(d => d.loc);
+    returnLegs = [];
+    activeDriver = null;
+    keepDrivers = true;
+    optimizePending = false;
+
+    Object.assign(cloud, {
+        id: plan.id, rev: plan.rev, savedAt: plan.savedAt, dirty: false, error: ""
+    });
+    $("ids").value = outlets.map(o => o.id).join(", ");
+
+    showTab("live");
+    buildRoute(false);
+}
+
+async function poll() {
+    if ($("app").hidden || !cloud.id || cloud.busy) return;
+
+    const { id, change } = cloud;
+
+    try {
+        const { plan, now } = await api("get");
+        if (change !== cloud.change || id !== cloud.id || cloud.busy) return;
+
+        cloud.error = "";
+
+        if (!plan || plan.id !== id || (plan.rev !== cloud.rev && !cloud.dirty)) {
+            if (plan && !cloud.dirty) {
+                usePlan(plan, now);
+                drawMap(true);
+                setStatus("Plan doosri jagah se badla gaya, naya dikha diya.");
+            } else {
+                cloud.error = "Server par plan badal chuka hai. Page refresh karein.";
+            }
+            return render();
+        }
+
+        clockGap = now - Date.now();
+        locations = plan.drivers.map(d => d.loc);
+
+        const fresh = new Map(
+            plan.drivers.flatMap(d => d.stops.map(s => [s.id, s]))
+        );
+        let reroute = false;
+
+        outlets.forEach(o => {
+            const s = fresh.get(o.id);
+            if (!s) return;
+            const was = o.skipped;
+            applyStatus(o, s);
+            if (was !== o.skipped) reroute = true;
+        });
+
+        checkAlerts(true);
+        if (reroute) buildRoute(false);
+        else {
+            render();
+            drawMap();
+        }
+    } catch (error) {
+        cloud.error = "Live haal nahi aa raha: " + error.message;
+        render();
+    }
+}
+
+setInterval(poll, POLL_MS);
+
+// Driver ki galti admin theek kare
+async function setStop(id, status) {
+    const o = outlets.find(x => x.id === id);
+    if (!o) return;
+
+    if (o.done && !confirm(
+        "Undo karne par is dukan ka payment hisaab bhi mit jayega. Pakka?"
+    )) return;
+
+    const was = { ...o };
+    applyStatus(o, { status, reason: status === "pending" ? "" : "Admin ne kiya" });
+
+    if (was.skipped !== o.skipped) buildRoute(false);
+    else { render(); drawMap(); }
+
+    if (!cloud.id) return;
+    cloud.change++;
+
+    try {
+        await api("mark", {
+            planId: cloud.id,
+            marks: [{ id, status, reason: o.reason, at: Date.now() }]
+        });
+    } catch (error) {
+        applyStatus(o, was);
+        buildRoute(false);
+        setStatus("❌ Server par nahi gaya: " + error.message);
+    }
+    cloud.change++;
+}
+
+// ==========================================
+// ALERTS
+// ==========================================
+
+const alerted = new Set();
+
+function serverNow() {
+    return Date.now() + clockGap;
+}
+
+function driverAlert(d) {
+    const loc = locations[d];
+    if (!loc || !pendingStops(d).length) return null;
+
+    const quiet = Math.floor((serverNow() - loc.at) / 60000);
+    if (quiet >= LOST_MIN) {
+        return {
+            key: `${d}-lost-${loc.at}`,
+            text: `${driverName(d)} ki location ${quiet} min se nahi aa rahi (phone ya page band, ya net nahi)`
+        };
+    }
+
+    const still = Math.floor((serverNow() - loc.since) / 60000);
+    if (still < settings.alertMin || distance(loc, START_LOCATION) < NEAR_GODOWN_KM) {
+        return null;
+    }
+
+    const near = driverStops(d)
+        .map(o => ({ o, km: distance(loc, o) }))
+        .sort((a, b) => a.km - b.km)[0];
+
+    return {
+        key: `${d}-still-${loc.since}`,
+        text: `${driverName(d)} ${still} min se ek hi jagah hai: ` +
+            (near.km < 0.15 ? `${near.o.name} par` : "raste mein")
+    };
+}
+
+function checkAlerts(sound) {
+    const list = Array.from({ length: settings.drivers }, (_, d) => driverAlert(d))
+        .filter(Boolean);
+
+    $("alerts").innerHTML = list
+        .map(a => `<div class="alert">⚠️ ${safe(a.text)}</div>`).join("");
+    $("alertDot").hidden = !list.length;
+    document.title = (list.length ? `(${list.length}) ` : "") + "Delivery Control";
+
+    list.filter(a => sound && !alerted.has(a.key)).forEach(a => {
+        alerted.add(a.key);
+        beep();
+        if (window.Notification?.permission === "granted") {
+            try { new Notification("Delivery alert", { body: a.text }); } catch (e) { /* mobile */ }
+        }
+    });
+}
+
+function beep() {
+    try {
+        const audio = new AudioContext();
+        const tone = audio.createOscillator();
+        tone.connect(audio.destination);
+        tone.frequency.value = 880;
+        tone.start();
+        tone.stop(audio.currentTime + 0.5);
+    } catch (e) { /* awaaz band ho to bhi alert dikhega */ }
+}
+
+// ==========================================
+// SCREEN
+// ==========================================
+
+let currentTab = "plan";
+
+function showTab(name) {
+    currentTab = name;
+    document.querySelectorAll("#tabs button").forEach(b =>
+        b.classList.toggle("on", b.dataset.tab === name));
+    ["plan", "live", "report", "people"].forEach(t => {
+        $("tab-" + t).hidden = t !== name;
+    });
+    render();
+}
+
+$("tabs").addEventListener("click", event => {
+    const button = event.target.closest("[data-tab]");
+    if (!button) return;
+    showTab(button.dataset.tab);
+
+    // Live aur Report hamesha taaza khule
+    if (["live", "report"].includes(currentTab)) poll();
+});
+
+function selectDriver(d) {
+    activeDriver = activeDriver === d ? null : d;
+    render();
+    drawMap(true);
+}
+
+function counts(d) {
+    const c = { all: 0, pending: 0, done: 0, skipped: 0, cancelled: 0, cash: 0, upi: 0, udhaar: 0 };
+    driverStops(d).forEach(o => {
+        c.all++;
+        c[o.status]++;
+        c.cash += o.cash;
+        c.upi += o.upi;
+        c.udhaar += o.udhaar;
+    });
+    return c;
+}
+
+function rupees(n) {
+    return "₹" + n.toLocaleString("en-IN");
+}
+
+function clock(ms) {
+    return new Date(ms).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" });
+}
+
+// Driver abhi kya kar raha hai, aur kab tak wapas aayega
+function driverState(d) {
+    const c = counts(d);
+    const loc = locations[d];
+
+    if (!c.all) return "Koi order nahi";
+    if (!c.pending) {
+        if (!loc || distance(loc, START_LOCATION) < NEAR_GODOWN_KM) return "✅ Kaam poora";
+        return `Godown wapas aa raha hai${loc.back ? `, ${clock(loc.back)} tak` : ""}`;
+    }
+    if (!loc) {
+        return c.all === c.pending ? "Abhi shuru nahi kiya" : "Location nahi aa rahi";
+    }
+
+    const back = loc.back || serverNow() + driverStats(d).total * 60000;
+    return `Wapsi lagbhag ${clock(back)} tak`;
+}
+
+function cardHtml(d, live) {
+    const c = counts(d);
+    const s = driverStats(d);
+    const open = activeDriver === d;
+    const width = n => `style="width:${n / c.all * 100}%"`;
+
+    return `
+        <div class="card ${open ? "open" : ""}">
+            <button class="card-top" data-act="select" data-driver="${d}">
+                <span class="dot" style="background:${driverColor(d)}"></span>
+                <span>
+                    <strong>${safe(driverName(d))}</strong>
+                    <span class="muted">${live
+                        ? safe(driverState(d))
+                        : s.stops.length
+                            ? `${s.stops.length} stops · ${s.km.toFixed(1)} km`
+                            : "Koi order nahi"}</span>
+                </span>
+                <span class="big">${live
+                    ? `${c.done}/${c.all}`
+                    : s.stops.length ? formatTime(s.total) : ""}</span>
+            </button>
+            ${live && c.all ? `
+                <div class="bar">
+                    <i ${width(c.done)}></i>
+                    <i class="skip" ${width(c.skipped)}></i>
+                    <i class="cancel" ${width(c.cancelled)}></i>
+                </div>
+                <div class="tags">
+                    <span class="tag">${c.pending} baaki</span>
+                    <span class="tag done">${c.done} delivered</span>
+                    <span class="tag skipped">${c.skipped} skip</span>
+                    <span class="tag cancelled">${c.cancelled} cancel</span>
+                </div>
+            ` : ""}
+            ${open ? driverStops(d).map(stopHtml).join("") : ""}
         </div>
     `;
 }
 
-async function cloudRun(message, work) {
-    if (cloud.busy) return;
-    cloud.busy = true;
-    cloud.message = message;
-    renderCloud();
+function stopHtml(o) {
+    const options = Array.from({ length: settings.drivers }, (_, d) =>
+        `<option value="${d}" ${d === o.driver ? "selected" : ""}>${safe(driverName(d))}</option>`
+    ).join("");
 
-    try {
-        await work();
-        cloud.message = "";
-    } catch (error) {
-        cloud.message = "❌ " + error.message;
-    }
+    const paid = [["Cash", o.cash], ["UPI", o.upi], ["Udhaar", o.udhaar]]
+        .filter(x => x[1]).map(x => `${x[0]} ${rupees(x[1])}`).join(", ");
 
-    cloud.busy = false;
-    renderCloud();
+    return `
+        <div class="stop">
+            <span class="num" style="background:${
+                o.done ? "#128a52" : o.skipped ? "#98a2b3" : driverColor(o.driver)
+            }">${o.no}</span>
+            <div>
+                <b>${safe(o.name)}</b>
+                <div class="muted">ID ${safe(o.id)}${o.leg ? ` · ${legText(o)}` : ""}</div>
+                ${o.status === "pending" ? "" : `
+                    <span class="tag ${o.status}">${STATUS_TEXT[o.status]}</span>
+                    <span class="muted">${safe([o.time, o.reason, paid].filter(Boolean).join(" · "))}</span>
+                `}
+                <div class="stop-tools">
+                    ${o.status === "pending" ? `
+                        <select data-move="${safe(o.id)}" aria-label="Driver badlo">${options}</select>
+                        ${cloud.id ? `
+                            <button class="btn small" data-act="done" data-id="${safe(o.id)}">Delivered</button>
+                            <button class="btn small" data-act="cancelled" data-id="${safe(o.id)}">Cancel</button>
+                        ` : ""}
+                    ` : `
+                        <button class="btn small" data-act="pending" data-id="${safe(o.id)}">↩ Undo</button>
+                    `}
+                </div>
+            </div>
+        </div>
+    `;
 }
 
-function savePlan() {
-    return cloudRun("Save ho raha hai...", async () => {
-        const token = routeToken;
-        const data = {
-            plan: {
-                start: START_LOCATION,
-                stopMin: settings.stopMin,
-                speed: settings.speed,
-                drivers: Array.from({ length: settings.drivers }, (_, d) => ({
-                    name: driverName(d),
-                    stops: driverStops(d).map(o => ({
-                        id: o.id,
-                        name: o.name,
-                        address: o.address,
-                        lat: o.lat,
-                        lng: o.lng,
-                        status: o.done ? "done" : o.skipped ? "skipped" : "pending"
-                    }))
-                }))
-            }
-        };
+function reportText() {
+    const lines = [`📋 *Delivery Report* (${cloud.savedAt})`];
+    const sum = { all: 0, done: 0, skipped: 0, cancelled: 0, pending: 0, cash: 0, upi: 0, udhaar: 0 };
 
-        let plan;
-        try {
-            plan = await cloudApi("save", data);
-        } catch (error) {
-            if (error.code !== "started") throw error;
+    for (let d = 0; d < settings.drivers; d++) {
+        const c = counts(d);
+        if (!c.all) continue;
+        Object.keys(sum).forEach(k => { sum[k] += c[k]; });
 
-            if (!confirm(
-                "Drivers purane plan par delivery shuru kar chuke hain. " +
-                "Naya plan save karne par unka route badal jayega. Pakka save karna hai?"
-            )) throw new Error("Save nahi kiya, purana plan chal raha hai.");
-
-            plan = await cloudApi("save", { ...data, force: true });
-        }
-
-        // Save ke beech batwara badal gaya ho to live mat maano
-        if (token !== routeToken) return;
-
-        cloud.planId = plan.id;
-        cloud.savedAt = plan.savedAt;
-    });
-}
-
-function openPlan() {
-    return cloudRun("Plan khul raha hai...", async () => {
-        const plan = await cloudApi("get");
-        if (!plan) throw new Error("Abhi koi plan save nahi hai.");
-
-        clearTimeout(searchTimer);
-        searchToken++;
-        optimizePending = false;
-
-        settings.drivers = plan.drivers.length;
-        settings.stopMin = plan.stopMin;
-        settings.speed = plan.speed;
-        saveSettings();
-        ["drivers", "stopMin", "speed"].forEach(key => {
-            document.querySelector(`[data-key="${key}"]`).value = settings[key];
-        });
-
-        activeDriver = null;
-        returnLegs = [];
-        outlets = plan.drivers.flatMap((driver, d) => driver.stops.map(s => ({
-            id: s.id,
-            name: s.name,
-            address: s.address,
-            lat: s.lat,
-            lng: s.lng,
-            link: "",
-            done: s.status === "done",
-            skipped: s.status === "skipped",
-            driver: d,
-            no: 0,
-            leg: null
-        })));
-
-        lastSearch = outlets.map(o => o.id).join(",");
-        document.getElementById("ids").value = outlets.map(o => o.id).join(", ");
-        const btn = document.getElementById("findBtn");
-        btn.disabled = false;
-        btn.textContent = "Find Outlets & Show Map";
-
-        cloud.planId = plan.id;
-        cloud.savedAt = plan.savedAt;
-
-        buildRoute(false);
-        render();
-        drawMap(true);
-    });
-}
-
-// Drivers ne jo delivered/skip kiya, use screen par lagao
-function applyPlan(plan) {
-    if (!plan || plan.id !== cloud.planId) {
-        cloud.planId = null;
-        cloud.message = "Server par doosra plan aa gaya hai. Saved plan kholo dabayein.";
-        renderCloud();
-        return;
-    }
-
-    const status = new Map(
-        plan.drivers.flatMap(d => d.stops.map(s => [s.id, s.status]))
-    );
-    let changed = false;
-    let reroute = false;
-
-    outlets.forEach(o => {
-        const s = status.get(o.id);
-        if (!s) return;
-        const done = s === "done";
-        const skipped = s === "skipped";
-        if (o.done === done && o.skipped === skipped) return;
-        if (o.skipped !== skipped) reroute = true;
-        o.done = done;
-        o.skipped = skipped;
-        changed = true;
-    });
-
-    if (reroute) buildRoute(false);
-    if (changed) {
-        render();
-        drawMap();
-    }
-}
-
-async function cloudMark(o) {
-    if (!cloud.planId) return;
-    cloud.marks++;
-
-    try {
-        await cloudApi("mark", {
-            planId: cloud.planId,
-            marks: [{
-                id: o.id,
-                status: o.done ? "done" : o.skipped ? "skipped" : "pending"
-            }]
-        });
-    } catch (error) {
-        cloud.message = "❌ Status drivers tak nahi gaya: " + error.message;
-        renderCloud();
-    }
-
-    cloud.marks++;
-}
-
-async function pollCloud() {
-    if (!cloud.planId || cloud.busy || document.hidden) return;
-
-    const marks = cloud.marks;
-    const planId = cloud.planId;
-
-    try {
-        const plan = await cloudApi("get");
-        if (marks !== cloud.marks || planId !== cloud.planId) return;
-
-        if (cloud.message) {
-            cloud.message = "";
-            renderCloud();
-        }
-        applyPlan(plan);
-    } catch (error) {
-        cloud.message = "⚠️ Live status nahi aa raha: " + error.message;
-        renderCloud();
-    }
-}
-
-setInterval(pollCloud, 60000);
-
-// ==========================================
-// DRIVER KO MESSAGE
-// ==========================================
-
-// Google Maps ek link mein 9 beech ke stops + 1 aakhri leta hai,
-// isliye lambe route ke kai link bante hain. Aakhri link godown par khatam.
-function mapsLinks(d) {
-    const points = [...pendingStops(d), START_LOCATION]
-        .map(p => `${p.lat.toFixed(6)},${p.lng.toFixed(6)}`);
-    const links = [];
-
-    for (let i = 0; i < points.length; i += 10) {
-        const part = points.slice(i, i + 10);
-        const destination = part.pop();
-
-        // Origin nahi diya: driver ki current location se shuru hoga
-        links.push(
-            "https://www.google.com/maps/dir/?api=1&travelmode=driving" +
-            `&destination=${encodeURIComponent(destination)}` +
-            (part.length
-                ? `&waypoints=${encodeURIComponent(part.join("|"))}`
-                : "")
+        lines.push(
+            `\n*${driverName(d)}*: ${c.done}/${c.all} delivered` +
+            (c.skipped ? `, ${c.skipped} skip` : "") +
+            (c.cancelled ? `, ${c.cancelled} cancel` : "") +
+            (c.pending ? `, ${c.pending} baaki` : ""),
+            `Cash ${rupees(c.cash)} | UPI ${rupees(c.upi)} | Udhaar ${rupees(c.udhaar)}`
         );
+
+        driverStops(d).forEach(o => {
+            if (o.skipped) {
+                lines.push(`- ${STATUS_TEXT[o.status]}: ${o.name} (${o.id}) ${o.reason}`);
+            }
+            if (o.udhaar) lines.push(`- Udhaar: ${o.name} (${o.id}) ${rupees(o.udhaar)}`);
+        });
     }
 
-    return links;
-}
-
-function driverMessage(d) {
-    const s = driverStats(d);
-    const links = mapsLinks(d);
-
-    let text =
-        `🚚 *${driverName(d)} - Delivery Route*\n` +
-        `Stops: ${s.stops.length} | ${s.km.toFixed(1)} km\n` +
-        `Total time: ${formatTime(s.total)} (godown wapsi ke saath)\n\n`;
-
-    text += links.length === 1
-        ? `🗺️ *Poora route:*\n${links[0]}\n\n`
-        : links.map((link, i) =>
-            `🗺️ *Route Part ${i + 1}*` +
-            (i ? ` (Part ${i} khatam hone par kholein)` : "") +
-            `:\n${link}\n\n`
-        ).join("");
-
-    s.stops.forEach(o => {
-        text +=
-            `*${o.no}. ${o.name}* (ID ${o.id})\n` +
-            (o.address ? `${o.address.slice(0, 70)}\n` : "") +
-            `https://maps.google.com/?q=${o.lat},${o.lng}\n\n`;
-    });
-
-    return text + "🏁 Aakhri stop ke baad godown wapas aayein.";
-}
-
-function sendWhatsApp(d) {
-    let phone = String(settings.people[d]?.phone || "")
-        .replace(/\D/g, "")
-        .replace(/^0+/, "");
-
-    if (phone.length === 10) phone = "91" + phone;
-
-    if (phone && phone.length < 11) {
-        setStatus(`${driverName(d)} ka WhatsApp number galat hai.`);
-        return;
-    }
-
-    // Number khali ho to WhatsApp khud contact chunne dega
-    window.open(
-        `https://wa.me/${phone}?text=${encodeURIComponent(driverMessage(d))}`,
-        "_blank"
+    lines.push(
+        `\n*TOTAL*: ${sum.done}/${sum.all} delivered, ${sum.skipped} skip, ` +
+        `${sum.cancelled} cancel, ${sum.pending} baaki`,
+        `Cash ${rupees(sum.cash)} | UPI ${rupees(sum.upi)} | Udhaar ${rupees(sum.udhaar)}`
     );
+
+    return { text: lines.join("\n"), sum };
 }
 
-// ==========================================
-// NEXT OUTLET
-// ==========================================
-
-function isNext(o) {
-    return pendingStops(o.driver)[0] === o;
+async function copyReport() {
+    try {
+        await navigator.clipboard.writeText(reportText().text);
+        setStatus("Report copy ho gayi.");
+    } catch (e) {
+        setStatus("Copy nahi hua, neeche se khud select karke copy karein.");
+    }
 }
 
-// Map aur list mein kaunse outlets dikhane hain
-function visibleOutlets() {
-    return activeDriver === null
-        ? outlets
-        : driverStops(activeDriver);
+function render() {
+    const all = Array.from({ length: settings.drivers }, (_, d) => d);
+    const wait = `<p class="muted">⏳ Batwara aur rasta ban raha hai...</p>`;
+
+    $("findBtn").disabled = routeLoading || cloud.busy;
+
+    $("chips").innerHTML = outlets.length && !routeLoading ? [
+        `<button class="chip ${activeDriver === null ? "" : "off"}" data-chip="">Sabhi</button>`,
+        ...all.filter(d => driverStops(d).length).map(d => `
+            <button class="chip ${activeDriver === null || activeDriver === d ? "" : "off"}" data-chip="${d}">
+                <span class="dot" style="background:${driverColor(d)}"></span>${safe(driverName(d))}
+            </button>`)
+    ].join("") : "";
+
+    $("planBox").innerHTML = !outlets.length ? "" : routeLoading ? wait : `
+        <h3>2. Batwara dekhein</h3>
+        ${all.map(d => cardHtml(d, false)).join("")}
+        <button class="btn" data-act="redo" ${
+            outlets.some(o => o.status !== "pending") ? "disabled" : ""
+        }>↻ Dobara baanto</button>
+    `;
+
+    $("tab-live").innerHTML = !cloud.id
+        ? `<p class="muted">Plan save karne ke baad drivers ka live haal yahan dikhega.</p>`
+        : all.map(d => cardHtml(d, true)).join("") +
+          `<p class="muted">Har minute apne aap update hota hai. Alert ke liye page khula rakhein.</p>`;
+
+    if (currentTab === "report") {
+        const { text, sum } = reportText();
+        $("tab-report").innerHTML = !cloud.id
+            ? `<p class="muted">Plan save karne ke baad report yahan banegi.</p>`
+            : `
+                <div class="totals">
+                    <div><b>${sum.done}</b><small>Delivered</small></div>
+                    <div><b>${sum.skipped}</b><small>Skip</small></div>
+                    <div><b>${sum.cancelled}</b><small>Cancel</small></div>
+                    <div><b>${rupees(sum.cash)}</b><small>Cash</small></div>
+                    <div><b>${rupees(sum.upi)}</b><small>UPI</small></div>
+                    <div><b>${rupees(sum.udhaar)}</b><small>Udhaar</small></div>
+                </div>
+                <button class="btn blue" data-act="copy">📋 Report copy karo</button>
+                <pre>${safe(text)}</pre>
+            `;
+    }
+
+    // Likhte waqt box na badle
+    if (!$("tab-people").contains(document.activeElement)) {
+        $("tab-people").innerHTML = all.map(d => people[d] ? `
+            <h3>${safe(driverName(d))}</h3>
+            <div class="person">
+                <input data-driver="${d}" data-field="name" placeholder="Naam" maxlength="40"
+                    value="${safe(people[d].name)}">
+                <input data-driver="${d}" data-field="phone" type="tel" placeholder="WhatsApp no."
+                    maxlength="20" value="${safe(people[d].phone)}">
+                <input data-driver="${d}" data-field="pin" inputmode="numeric" maxlength="6"
+                    aria-label="PIN" value="${safe(people[d].pin)}">
+            </div>
+            <button class="btn small" style="margin-top:7px" data-act="send" data-driver="${d}">
+                📲 Link aur PIN WhatsApp karo</button>
+        ` : "").join("") +
+        `<p class="muted">Aakhri box PIN hai. Har driver ko sirf uska apna PIN dein.</p>`;
+    }
+
+    $("saveBar").innerHTML = `
+        <div class="muted">${
+            cloud.error ? `⚠️ ${safe(cloud.error)}` :
+            !outlets.length ? "Shuru karne ke liye Outlet IDs dalein." :
+            cloud.dirty ? "🟠 Badlav abhi save nahi hue, drivers ko nahi dikhenge." :
+            `🟢 Live · ${safe(cloud.savedAt)} ko save hua`
+        }</div>
+        <button class="btn green" data-act="save" ${
+            cloud.dirty && outlets.length && !routeLoading && !cloud.busy ? "" : "disabled"
+        }>${cloud.busy ? "Save ho raha hai..." : "💾 Drivers ke liye save karo"}</button>
+    `;
+
+    checkAlerts(false);
 }
 
+document.querySelector("aside").addEventListener("click", event => {
+    const button = event.target.closest("[data-act]");
+    if (!button) return;
+
+    const { act, id, driver } = button.dataset;
+
+    if (act === "select") selectDriver(Number(driver));
+    else if (act === "save") savePlan();
+    else if (act === "copy") copyReport();
+    else if (act === "send") sendLink(Number(driver));
+    else if (act === "redo") {
+        keepDrivers = false;
+        buildRoute(true);
+    } else setStop(id, act);
+});
+
+document.querySelector("aside").addEventListener("change", event => {
+    const id = event.target.dataset.move;
+    if (id) moveStop(id, Number(event.target.value));
+});
+
+$("chips").addEventListener("click", event => {
+    const chip = event.target.closest("[data-chip]");
+    if (!chip) return;
+    if (chip.dataset.chip === "") activeDriver = null;
+    else return selectDriver(Number(chip.dataset.chip));
+    render();
+    drawMap(true);
+});
+
 // ==========================================
-// OUTLET MARKER
+// MAP
 // ==========================================
+
+function createMap() {
+    map = L.map("map", { preferCanvas: true })
+        .setView([START_LOCATION.lat, START_LOCATION.lng], 12);
+
+    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        maxZoom: 19,
+        attribution: "&copy; OpenStreetMap | Routes: OSRM",
+        updateWhenIdle: true,
+        keepBuffer: 3
+    }).addTo(map);
+
+    routeLayer = L.layerGroup().addTo(map);
+    markerLayer = L.layerGroup().addTo(map);
+    truckLayer = L.layerGroup().addTo(map);
+
+    map.on("zoomend moveend", scheduleLabelPlacement);
+}
+
+window.addEventListener("resize", () => {
+    map?.invalidateSize(false);
+    scheduleLabelPlacement();
+});
 
 function makePin(o) {
-    const next = !routeLoading && isNext(o);
-
-    const numberColor = o.done
-        ? "#16a36a"
+    const color = o.done ? "#128a52"
         : o.skipped ? "#98a2b3"
-        : routeLoading ? "#000000" : driverColor(o.driver);
+        : routeLoading ? "#172033" : driverColor(o.driver);
 
     return L.divIcon({
-        className: "outlet-marker-icon",
-
+        className: "",
         html: `
-            <div class="outlet-marker-wrap" style="
-                position:relative;
-                width:1px;
-                height:1px;
-                overflow:visible;
-                pointer-events:none;
-            ">
-                <span class="pin-number" style="
-                    position:absolute;
-                    left:0;
-                    top:0;
-                    transform:translate(-50%,-50%);
-                    display:flex;
-                    align-items:center;
-                    justify-content:center;
-                    width:20px;
-                    height:20px;
-                    border-radius:50%;
-                    background:${numberColor};
-                    color:#ffffff;
-                    border:${next ? "2px solid #ffc400" : "0.5px solid #ffffff"};
-                    box-shadow:0 1px 5px rgba(0,0,0,.55);
-                    font-size:9px;
-                    font-weight:800;
-                    line-height:1;
-                    box-sizing:border-box;
-                    z-index:3;
-                    pointer-events:auto;
-                ">${routeLoading ? "" : o.no}</span>
-
-                <span class="pin-name"
-                    title="${safe(o.name)}"
-                    style="
-                        position:absolute;
-                        left:18px;
-                        top:0;
-                        transform:translateY(-50%);
-                        display:inline-block;
-                        background:rgba(255,255,255,.97);
-                        color:#142338;
-                        border:1px solid #183b65;
-                        border-radius:4px;
-                        padding:3px 5px;
-                        font-size:10px;
-                        font-weight:700;
-                        line-height:13px;
-                        white-space:nowrap;
-                        box-shadow:0 1px 3px rgba(0,0,0,.3);
-                        max-width:150px;
-                        overflow:hidden;
-                        text-overflow:ellipsis;
-                        box-sizing:border-box;
-                        z-index:4;
-                        pointer-events:auto;
-                    "
+            <div style="position:relative;width:1px;height:1px;">
+                <span style="position:absolute;transform:translate(-50%,-50%);
+                    width:22px;height:22px;border-radius:50%;background:${color};
+                    color:#fff;border:2px solid #fff;box-shadow:0 1px 4px #0007;
+                    display:grid;place-items:center;font:700 10px system-ui,sans-serif;">
+                    ${routeLoading ? "" : o.done ? "✓" : o.no}</span>
+                <span class="pin-name" style="position:absolute;max-width:140px;
+                    overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+                    background:#fffffff2;color:#172033;border-radius:5px;padding:2px 6px;
+                    font:600 11px/14px system-ui,sans-serif;box-shadow:0 1px 3px #0005;"
                 >${safe(o.name)}</span>
             </div>
         `,
@@ -1776,18 +1650,12 @@ function scheduleLabelPlacement() {
     });
 }
 
-// Recalculate after map movement and zoom.
-map.on("zoomend moveend", scheduleLabelPlacement);
-
-window.addEventListener("resize", scheduleLabelPlacement);
-
 // ==========================================
-// DRAW ROUTE LINE
+// ROUTE AUR PINS
 // ==========================================
 
 function drawRoute() {
     routeLayer.clearLayers();
-
     if (routeLoading) return;
 
     const lines = [];
@@ -1796,457 +1664,92 @@ function drawRoute() {
         if (activeDriver !== null && activeDriver !== d) continue;
 
         const stops = driverStops(d).filter(o => !o.skipped);
-        let from = "Godown";
-
         stops.forEach(o => {
-            if (o.leg) lines.push({
-                leg: o.leg, d, done: o.done, from, to: `${o.no}. ${o.name}`
-            });
-            from = o.name;
+            if (o.leg) lines.push({ leg: o.leg, d, done: o.done, to: `${o.no}. ${o.name}` });
         });
-
-        if (stops.length && returnLegs[d]) lines.push({
-            leg: returnLegs[d], d, back: true, from, to: "Godown wapsi"
-        });
+        if (stops.length && returnLegs[d]) {
+            lines.push({ leg: returnLegs[d], d, back: true, to: "Godown wapsi" });
+        }
     }
 
-    // Delivered sabse neeche
+    // Delivered wala rasta sabse neeche
     lines.sort((a, b) => (b.done ? 1 : 0) - (a.done ? 1 : 0));
 
-    lines.forEach(x => {
-        L.polyline(x.leg.path, {
-            color: "#ffffff",
-            weight: 7,
-            opacity: x.back ? 0 : 0.9,
-            interactive: false
-        }).addTo(routeLayer);
-    });
+    lines.filter(x => !x.back).forEach(x => L.polyline(x.leg.path, {
+        color: "#fff", weight: 7, opacity: 0.9, interactive: false
+    }).addTo(routeLayer));
 
-    lines.forEach(x => {
-        L.polyline(x.leg.path, {
-            color: x.done ? "#98a2b3" : driverColor(x.d),
-            weight: x.back ? 3 : 5,
-            opacity: x.back ? 0.6 : 0.9,
-            dashArray: x.back || x.leg.approx ? "7 7" : null
-        })
-            .addTo(routeLayer)
-            .bindPopup(`
-                <b>${safe(driverName(x.d))}</b>
-                <br>${legText(x)}
-                <br>${safe(x.from)}
-                <br>↓
-                <br>${safe(x.to)}
-            `);
-    });
+    lines.forEach(x => L.polyline(x.leg.path, {
+        color: x.done ? "#a3acbd" : driverColor(x.d),
+        weight: x.back ? 3 : 4.5,
+        opacity: x.back ? 0.55 : 0.9,
+        dashArray: x.back || x.leg.approx ? "7 7" : null
+    }).addTo(routeLayer).bindPopup(
+        `<b>${safe(driverName(x.d))}</b><br>${safe(x.to)}<br>${legText(x)}`
+    ));
 }
 
-// ==========================================
-// DRAW MAP
-// ==========================================
-
-// fit = true: poora route screen par laane ke liye zoom badlo
+// fit = true: poora route screen par lao
 function drawMap(fit = false) {
+    if (!map) return;
+
     markerLayer.clearLayers();
+    truckLayer.clearLayers();
     outletMarkers = [];
 
-    // FIXED STARTING POINT
+    L.marker([START_LOCATION.lat, START_LOCATION.lng], {
+        icon: L.divIcon({
+            className: "",
+            html: `<div class="truck">🏠 Godown</div>`,
+            iconSize: [0, 0]
+        })
+    }).addTo(markerLayer);
 
-    L.marker(
-        [START_LOCATION.lat, START_LOCATION.lng],
-        {
+    const shown = outlets.filter(o => activeDriver === null || o.driver === activeDriver);
+
+    shown.forEach(o => {
+        const marker = L.marker([o.lat, o.lng], { icon: makePin(o), riseOnHover: true })
+            .addTo(markerLayer)
+            .bindPopup(
+                `<b>${o.no}. ${safe(o.name)}</b><br>${safe(driverName(o.driver))}` +
+                ` · ${STATUS_TEXT[o.status]}<br>ID ${safe(o.id)}<br>${safe(o.address)}`
+            );
+        outletMarkers.push(marker);
+    });
+
+    locations.forEach((loc, d) => {
+        if (!loc || (activeDriver !== null && activeDriver !== d)) return;
+        const old = serverNow() - loc.at > LOST_MIN * 60000;
+        L.marker([loc.lat, loc.lng], {
             icon: L.divIcon({
                 className: "",
-                html: `
-                    <div class="you-pin"
-                         style="
-                            background:#16a36a;
-                            width:16px;
-                            height:16px;
-                            border:3px solid #ffffff;
-                            border-radius:50%;
-                            box-shadow:0 1px 5px rgba(0,0,0,.5);
-                         ">
-                    </div>
-                `,
-                iconSize: [22, 22],
-                iconAnchor: [11, 11]
-            })
-        }
-    )
-        .addTo(markerLayer)
-        .bindPopup("Fixed Delivery Starting Point");
-
-    // OPTIONAL CURRENT GPS MARKER
-
-    if (currentLocation) {
-        L.marker(
-            [currentLocation.lat, currentLocation.lng],
-            {
-                icon: L.divIcon({
-                    className: "",
-                    html: `
-                        <div class="you-pin"
-                             style="
-                                background:#2478e8;
-                                width:16px;
-                                height:16px;
-                                border:3px solid #ffffff;
-                                border-radius:50%;
-                                box-shadow:0 1px 5px rgba(0,0,0,.5);
-                             ">
-                        </div>
-                    `,
-                    iconSize: [22, 22],
-                    iconAnchor: [11, 11]
-                })
-            }
-        )
-            .addTo(markerLayer)
-            .bindPopup("Your Current Location");
-    }
-
-    const coords = [];
-
-    visibleOutlets().forEach((o, i) => {
-        const marker = L.marker(
-            [o.lat, o.lng],
-            {
-                icon: makePin(o),
-                keyboard: true,
-                riseOnHover: true,
-                zIndexOffset: 1000 - i
-            }
-        ).addTo(markerLayer);
-
-        outletMarkers.push(marker);
-
-        marker.bindPopup(`
-            <b>${o.no}. ${safe(o.name)}</b>
-            <br>${safe(driverName(o.driver))}
-            <br>Outlet ID: ${safe(o.id)}
-            <br>${safe(o.address)}
-            ${o.skipped ? "" : `<br>${legText(o)}`}
-            <br>
-            <button onclick="navigateTo('${safe(o.id)}')">
-                Navigate
-            </button>
-        `);
-
-        coords.push([o.lat, o.lng]);
+                html: `<div class="truck" style="background:${driverColor(d)};${
+                    old ? "opacity:.6" : ""}">🚚 ${safe(driverName(d))}</div>`,
+                iconSize: [0, 0]
+            }),
+            zIndexOffset: 5000
+        }).addTo(truckLayer).bindPopup(
+            `<b>${safe(driverName(d))}</b><br>Location ${clock(loc.at - clockGap)} ki hai`
+        );
     });
 
     drawRoute();
-    updateSummary();
 
-    // MAP ZOOM
-
-    if (fit && coords.length) {
+    if (fit && shown.length) {
         map.fitBounds(
-            [[START_LOCATION.lat, START_LOCATION.lng], ...coords],
-            {
-                padding: [35, 35],
-                maxZoom: 15
-            }
+            [START_LOCATION, ...shown].map(p => [p.lat, p.lng]),
+            { paddingTopLeft: [40, 70], paddingBottomRight: [40, 30], maxZoom: 15 }
         );
     }
 
-    requestAnimationFrame(() => {
-        map.invalidateSize(false);
-        scheduleLabelPlacement();
-    });
+    scheduleLabelPlacement();
 }
 
 // ==========================================
-// DELIVERY LIST
+// START
 // ==========================================
-
-function render() {
-    const list = document.getElementById("stopList");
-
-    list.innerHTML = "";
-
-    visibleOutlets().forEach(o => {
-        const div = document.createElement("div");
-
-        div.className =
-            "stop" +
-            (o.done ? " done" : "") +
-            (o.skipped ? " skipped" : "");
-
-        div.innerHTML = `
-            <div class="stop-no" ${
-                o.done || routeLoading
-                    ? ""
-                    : `style="background:${driverColor(o.driver)}"`
-            }>
-                ${o.done ? "✓" : o.no || "•"}
-            </div>
-
-            <div class="stop-main">
-                <div class="stop-name">
-                    ${safe(o.name)}
-                </div>
-
-                <div class="stop-meta">
-                    ${routeLoading ? "" : `<b>${safe(driverName(o.driver))}</b> · `}ID: ${safe(o.id)}
-                    <br>
-                    ${safe(o.address || "Address not available")}
-                    ${o.skipped ? "" : `<br><b>${legText(o)}</b>`}
-                </div>
-
-                <span class="tag">
-                    ${
-                        o.done ? "DELIVERED" :
-                        o.skipped ? "SKIPPED" :
-                        !routeLoading && isNext(o) ? "NEXT STOP" :
-                        "PENDING"
-                    }
-                </span>
-            </div>
-
-            <div class="stop-actions">
-                <button class="secondary"
-                    onclick="navigateTo('${safe(o.id)}')">
-                    Go
-                </button>
-
-                <button class="${o.done ? "warning" : "success"}"
-                    onclick="toggleDone('${safe(o.id)}')">
-                    ${o.done ? "Undo" : "Delivered"}
-                </button>
-
-                <button class="danger"
-                    onclick="skipStop('${safe(o.id)}')">
-                    ${o.skipped ? "Undo Skip" : "Skip"}
-                </button>
-            </div>
-        `;
-
-        list.appendChild(div);
-    });
-
-    const done = outlets.filter(o => o.done).length;
-
-    const pending = outlets.filter(
-        o => !o.done && !o.skipped
-    ).length;
-
-    document.getElementById("totalCount").textContent =
-        outlets.length;
-
-    document.getElementById("doneCount").textContent =
-        done;
-
-    document.getElementById("pendingCount").textContent =
-        pending;
-
-    const next = activeDriver === null
-        ? null
-        : pendingStops(activeDriver)[0];
-
-    document.getElementById("nextInfo").textContent =
-        !outlets.length ? "No route loaded." :
-        !pending ? "All outlets processed." :
-        activeDriver === null
-            ? "Kisi ek driver ka route dekhne ke liye uska Map button dabayein." :
-        next
-            ? `${driverName(activeDriver)} – Next: ${next.name} (ID ${next.id}) – ${legText(next)}`
-            : `${driverName(activeDriver)} ka kaam complete.`;
-
-    renderDrivers();
-}
-
-// ==========================================
-// DELIVERED / UNDO
-// ==========================================
-
-function toggleDone(id) {
-    const o = outlets.find(x => x.id === id);
-
-    if (!o) return;
-
-    const wasSkipped = o.skipped;
-
-    o.done = !o.done;
-
-    if (o.done) {
-        o.skipped = false;
-    }
-
-    render();
-    drawMap();
-
-    cloudMark(o);
-
-    // Skipped stop wapas route mein aaya: rasta dobara banao
-    if (wasSkipped) buildRoute(false);
-}
-
-// ==========================================
-// SKIP OUTLET
-// ==========================================
-
-function skipStop(id) {
-    const o = outlets.find(x => x.id === id);
-
-    if (!o) return;
-
-    o.skipped = !o.skipped;
-
-    if (o.skipped) {
-        o.done = false;
-    }
-
-    render();
-    drawMap();
-
-    cloudMark(o);
-
-    // Rasta badal gaya, isliye dobara banao
-    buildRoute(false);
-}
-
-// ==========================================
-// GOOGLE MAPS NAVIGATION
-// ==========================================
-
-function navigateTo(id) {
-    const o = outlets.find(x => x.id === id);
-
-    if (!o) return;
-
-    const url =
-        `https://www.google.com/maps/dir/?api=1` +
-        `&origin=${START_LOCATION.lat},${START_LOCATION.lng}` +
-        `&destination=${o.lat},${o.lng}` +
-        `&travelmode=driving`;
-
-    window.open(url, "_blank");
-}
-
-// ==========================================
-// NAVIGATE NEXT / FULL ROUTE
-// ==========================================
-
-// Ye buttons ek driver ke liye hain
-function chosenDriver() {
-    const d = settings.drivers === 1 ? 0 : activeDriver;
-
-    if (routeLoading || !outlets.length) {
-        setStatus("Pehle route taiyar hone dein.");
-        return null;
-    }
-
-    if (d === null) {
-        setStatus("Pehle driver chunein: uske card mein Map button dabayein.");
-        return null;
-    }
-
-    if (!pendingStops(d).length) {
-        setStatus("Koi pending outlet nahi hai.");
-        return null;
-    }
-
-    return d;
-}
-
-function openNext() {
-    const d = chosenDriver();
-    if (d !== null) navigateTo(pendingStops(d)[0].id);
-}
-
-function openFullRoute() {
-    const d = chosenDriver();
-    if (d === null) return;
-
-    const links = mapsLinks(d);
-    window.open(links[0], "_blank");
-
-    if (links.length > 1) {
-        setStatus(
-            `Route ke ${links.length} parts hain, Part 1 khula hai. ` +
-            "Saare links driver ke message mein hain."
-        );
-    }
-}
-
-// ==========================================
-// COPY ROUTE
-// ==========================================
-
-// Driver chuna ho to uska, warna sabka
-function copyRoute() {
-    if (routeLoading || !outlets.length) {
-        setStatus("Pehle route taiyar hone dein.");
-        return;
-    }
-
-    const list = Array.from({ length: settings.drivers }, (_, d) => d)
-        .filter(d => activeDriver === null || activeDriver === d)
-        .filter(d => pendingStops(d).length);
-
-    if (!list.length) {
-        setStatus("Koi pending outlet nahi hai.");
-        return;
-    }
-
-    copyText(list.map(driverMessage).join("\n\n====================\n\n"));
-}
-
-function copyAllDetails() {
-    copyRoute();
-}
-
-async function copyText(text) {
-    try {
-        if (navigator.clipboard?.writeText) {
-            await navigator.clipboard.writeText(text);
-
-        } else {
-            const temp = document.createElement("textarea");
-
-            temp.value = text;
-            document.body.appendChild(temp);
-
-            temp.select();
-            document.execCommand("copy");
-
-            temp.remove();
-        }
-
-        setStatus("Route details copied.");
-
-    } catch (e) {
-        setStatus("Copy nahi ho paya. HTTPS website use karein.");
-    }
-}
-
-// ==========================================
-// INITIAL STARTUP
-// ==========================================
-
-// GPS is NOT required for outlet search.
-
-document.getElementById("gpsLabel").textContent =
-    "GPS optional";
 
 loadSettings();
-createDriverPanel();
+renderSettings();
 
-// config.js mein driver web ka server URL hota hai
-const configFile = document.createElement("script");
-configFile.src = "config.js";
-configFile.onload = configFile.onerror = renderCloud;
-document.head.appendChild(configFile);
-
-// Show fixed starting point immediately.
-drawMap();
-
-// Start loading Sheet data in the background.
-ensureSheet().catch(error => {
-    console.warn(error);
-
-    setStatus(
-        "Google Sheet load nahi hui. Internet check karein."
-    );
-});
+if (localStorage.getItem(KEY_NAME)) openApp();

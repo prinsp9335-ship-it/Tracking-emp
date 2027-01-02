@@ -88,6 +88,24 @@ button:disabled { opacity: .5; }
 .pin.over { background: #98a2b3; }
 .pin-wrap { padding-bottom: 6px; }
 .pin-wrap.next { z-index: 2; }
+.pin-wrap { cursor: pointer; }
+.pin.place { background: #8430ce; }
+.shop-photo { display: block; width: 100%; padding: 0; margin: 0 0 12px; border-radius: 14px; overflow: hidden; background: #eef1f7; }
+.shop-photo img { display: block; width: 100%; height: 190px; object-fit: cover; }
+#photo { position: fixed; inset: 0; z-index: 20; width: 100%; padding: 0; background: #000; }
+#photo img { width: 100%; height: 100%; object-fit: contain; }
+#photo span { position: absolute; right: 16px; top: max(16px, env(safe-area-inset-top)); width: 46px; height: 46px; border-radius: 50%;
+    background: #fff; display: grid; place-items: center; font-size: 20px; }
+.links { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 8px; }
+a.btn { display: block; text-align: center; text-decoration: none; font-size: 15px; padding: 13px 6px; }
+.billrow { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 14px; padding-top: 14px; border-top: 1px solid #e4e8f0; }
+.billrow input, #q { width: 100%; padding: 12px; border: 1px solid #d3d9e5; border-radius: 12px; }
+.find { display: grid; grid-template-columns: 1fr 88px; gap: 8px; margin-top: 10px; }
+.find .btn { margin: 0; padding: 12px 6px; }
+.hit { display: block; width: 100%; text-align: left; background: #f5f7fb; border-radius: 12px; padding: 12px; margin-top: 8px; }
+#popatBtn.on { background: #c9f2d9; box-shadow: 0 0 0 4px #128a5266; }
+#popatSay { position: absolute; left: 12px; right: 70px; top: 12px; z-index: 2; background: #fff; border-radius: 14px;
+    padding: 9px 12px; font-size: 14px; box-shadow: 0 2px 8px #0003; max-height: 96px; overflow: hidden; }
 .car { width: 46px; height: 46px; z-index: 3; }
 </style>
 </head>
@@ -118,7 +136,10 @@ button:disabled { opacity: .5; }
             <button data-act="voice" id="voiceBtn" aria-label="Awaaz">🔊</button>
             <button data-act="preview" aria-label="Poora route">🗺️</button>
             <button data-act="list" aria-label="Saare stops">📋</button>
+            <button data-act="search" aria-label="Dukan ya jagah dhoondo">🔍</button>
+            <button data-act="popat" id="popatBtn" aria-label="Popat se baat karo" hidden>🦜</button>
         </div>
+        <div id="popatSay" hidden></div>
         <button id="recenter" data-act="follow" hidden>📍 Wapas raste par</button>
     </div>
     <div id="card"></div>
@@ -126,6 +147,7 @@ button:disabled { opacity: .5; }
 
 <div id="list" hidden></div>
 <div id="sheet" class="sheet" hidden><div id="sheetBox"></div></div>
+<button id="photo" data-act="closePhoto" aria-label="Photo band karo" hidden><img alt=""><span>✕</span></button>
 
 <script src="https://unpkg.com/maplibre-gl@5.24.2/dist/maplibre-gl.js"></script>
 <script src="config.js"></script>

@@ -58,6 +58,7 @@ let tracking = false;
 let offline = false;
 let syncing = false;
 let target = null;       // "Pehle yahan jao"
+let place = null;        // search se chuni jagah, jo route mein nahi hai
 
 let me = null;           // { lat, lng, speed, heading, accuracy }
 let gpsError = "";
@@ -172,7 +173,7 @@ function pending() {
 }
 
 function goal() {
-    return pending()[0] || plan.start;
+    return place || pending()[0] || plan.start;
 }
 
 async function open() {
@@ -325,7 +326,7 @@ async function sendLocation() {
     const list = pending();
 
     // Sab ho gaya aur godown pahunch gaye: location band
-    if (!list.length && me && distance(me, plan.start) < HOME_KM) {
+    if (!list.length && !place && me && distance(me, plan.start) < HOME_KM) {
         try {
             await api("loc", { stop: true });
             tracking = false;
@@ -457,7 +458,7 @@ function setFollow(on) {
 function preview() {
     setFollow(false);
     const box = new maplibregl.LngLatBounds();
-    [plan.start, ...pending(), me].filter(Boolean).forEach(p => box.extend([p.lng, p.lat]));
+    [plan.start, ...pending(), place, me].filter(Boolean).forEach(p => box.extend([p.lng, p.lat]));
     map?.fitBounds(box, { padding: 50, bearing: 0, pitch: 0, duration: 800, maxZoom: 15 });
 }
 
@@ -493,9 +494,18 @@ function drawPins() {
         el.innerHTML = `<div class="pin ${
             s === next ? "next" : s.status === "pending" ? "" : "over"
         }"><span>${s.status === "done" ? "✓" : i + 1}</span></div>`;
+        el.addEventListener("click", () => openShop(s));
         pins.push(new maplibregl.Marker({ element: el, anchor: "bottom" })
             .setLngLat([s.lng, s.lat]).addTo(map));
     });
+
+    if (place) {
+        const el = document.createElement("div");
+        el.className = "pin-wrap next";
+        el.innerHTML = `<div class="pin place"><span>★</span></div>`;
+        pins.push(new maplibregl.Marker({ element: el, anchor: "bottom" })
+            .setLngLat([place.lng, place.lat]).addTo(map));
+    }
 }
 
 function drawLines() {
@@ -542,12 +552,12 @@ async function askRoute(points, heading) {
 
 async function updateRoute(force = false) {
     const list = pending();
-    const ids = [plan.id, ...list.map(s => s.id)].join();
+    const ids = [plan.id, place ? `${place.lat}/${place.lng}` : "", ...list.map(s => s.id)].join();
     if (!force && ids === legIds) return;
 
     const token = ++routeToken;
     const same = ids === legIds;
-    const points = [here(), ...list, plan.start];
+    const points = [here(), place, ...list, plan.start].filter(Boolean);
 
     legIds = ids;
     lastRoute = Date.now();
@@ -717,14 +727,14 @@ function instruction(turn) {
     const right = side.includes("right");
 
     if (type === "arrive") {
-        const shop = pending().length > 0;
+        const shop = place || pending().length > 0;
         return {
             icon: "🏁",
             text: shop
-                ? "Dukan" + (left ? " baayi taraf" : right ? " daayi taraf" : " saamne")
+                ? (place ? "Jagah" : "Dukan") + (left ? " baayi taraf" : right ? " daayi taraf" : " saamne")
                 : "Godown",
             say: shop
-                ? "दुकान" + (left ? " बाईं तरफ है" : right ? " दाईं तरफ है" : " सामने है")
+                ? (place ? "जगह" : "दुकान") + (left ? " बाईं तरफ है" : right ? " दाईं तरफ है" : " सामने है")
                 : "गोदाम है"
         };
     }
@@ -776,6 +786,7 @@ function nextTurn() {
 
 function speak(text) {
     if (!voiceOn) return;
+    if (text) popatStop();      // raste ki awaaz hamesha pehle
 
     if (app) {
         app.TextToSpeech.stop()
@@ -812,7 +823,7 @@ function drawTurn() {
     if (distance(me, goal()) < ARRIVE_KM) {
         if (!nav.arrived) {
             nav.arrived = true;
-            speak(shop ? "आप दुकान पर पहुँच गए" : "आप गोदाम पहुँच गए");
+            speak(place ? "आप जगह पर पहुँच गए" : shop ? "आप दुकान पर पहुँच गए" : "आप गोदाम पहुँच गए");
         }
         return showTurn("🏁", "Aap pahunch gaye", goal().name || "Godown");
     }
@@ -993,6 +1004,7 @@ function showNotice() {
 }
 
 function refresh() {
+    $("popatBtn").hidden = !popatReady();
     drawPins();
     drawCard();
     drawTurn();
@@ -1024,12 +1036,28 @@ function drawCard() {
     const google = `<a class="round" href="${googleLink(goal())}" target="_blank" rel="noopener"
         aria-label="Google Maps">G</a>`;
 
+    if (place) {
+        $("card").innerHTML = `
+            <div class="head">
+                <span class="badge" style="background:#8430ce">★</span>
+                <div>
+                    <h2>${safe(place.name)}</h2>
+                    <div class="muted">${safe(place.address)}</div>
+                </div>
+                ${google}
+            </div>
+            <div id="eta">${eta}</div>
+            <button class="btn blue" data-act="endPlace">↩ Apne route par wapas</button>
+        `;
+        return;
+    }
+
     if (next) {
         const phone = (next.phone || "").replace(/[^\d+]/g, "");
         $("card").innerHTML = `
             <div class="head">
                 <span class="badge">${plan.stops.indexOf(next) + 1}</span>
-                <div>
+                <div data-act="shop" data-id="${safe(next.id)}">
                     <h2>${safe(next.name)}</h2>
                     <div class="muted">${safe(next.address)}</div>
                 </div>
@@ -1081,6 +1109,7 @@ function drawList() {
                         : ""}
             </div>
         `).join("")}
+        ${popatReady() ? `<button class="btn" style="margin-bottom:9px" data-act="forget">🦜 Popat ki yaadein mitao</button>` : ""}
         <button class="btn" data-act="logout">Logout</button>
     `;
 }
@@ -1109,6 +1138,11 @@ function askDelivered() {
         <label class="pay">💵 Cash <input id="cash" type="number" inputmode="decimal" min="0" placeholder="₹"></label>
         <label class="pay">📱 UPI <input id="upi" type="number" inputmode="decimal" min="0" placeholder="₹"></label>
         <label class="pay">📒 Udhaar <input id="udhaar" type="number" inputmode="decimal" min="0" placeholder="₹"></label>
+        <div class="billrow">
+            <input id="bill" placeholder="🧾 Bill no." maxlength="40" aria-label="Bill number" value="${safe(s.bill)}">
+            <input id="amount" type="number" inputmode="decimal" min="0" placeholder="Bill ₹"
+                aria-label="Bill amount" value="${s.amount || ""}">
+        </div>
         <button class="btn green" data-act="confirm">✅ Haan, maal de diya</button>
         <button class="btn" data-act="closeSheet">Wapas</button>
     `);
@@ -1131,7 +1165,274 @@ function askSkip() {
     `);
 }
 
+// ==========================================
+// DUKAN KI DETAIL + PHOTO
+// ==========================================
+
+let shown = null;        // detail mein khuli dukan ya jagah
+
+function openShop(s) {
+    shown = s;
+    const mine = plan.stops.includes(s);
+    const next = pending()[0];
+    const phone = (s.phone || "").replace(/[^\d+]/g, "");
+    let wa = phone.replace(/\D/g, "").replace(/^0+/, "");
+    if (wa.length === 10) wa = "91" + wa;
+
+    const min = s === next && !place && legs.length
+        ? Math.max(5, Math.round(leftKm() / plan.speed * 60 / 5) * 5) : 30;
+    const message = `Namaste, aapki delivery lagbhag ${min} minute mein pahunch rahi hai.`;
+    const paid = [["Cash", s.cash], ["UPI", s.upi], ["Udhaar", s.udhaar]]
+        .filter(x => x[1]).map(x => `${x[0]} ${rupees(x[1])}`).join(" · ");
+    const bill = [s.bill && `Bill ${s.bill}`, s.amount && rupees(s.amount)].filter(Boolean).join(" · ");
+
+    openSheet(`
+        ${/^https:\/\//.test(s.image || "") ? `
+            <button class="shop-photo" data-act="photo" aria-label="Photo badi karo">
+                <img src="${safe(s.image)}" alt="Dukan ki photo" referrerpolicy="no-referrer"
+                    onerror="this.parentNode.remove()">
+            </button>` : ""}
+        <h2>${safe(s.name)}</h2>
+        ${mine ? `<span class="tag ${s.status}">${s === next ? "Agla" : STATUS_TEXT[s.status]}</span>` : ""}
+        <div class="muted">${safe([s.id && `ID ${s.id}`, s.address].filter(Boolean).join(" · "))}</div>
+        ${me ? `<div class="muted">Yahan se seedhi doori ${formatKm(distance(me, s))}</div>` : ""}
+        ${bill ? `<div>🧾 ${safe(bill)}</div>` : ""}
+        ${s.status && s.status !== "pending"
+            ? `<div>${safe([s.time, s.reason, paid].filter(Boolean).join(" · "))}</div>` : ""}
+        <div class="links">
+            ${phone ? `<a class="btn" href="tel:${phone}">📞 Call</a>` : ""}
+            ${wa.length > 10 && s.status === "pending" ? `<a class="btn" target="_blank" rel="noopener"
+                href="https://wa.me/${wa}?text=${encodeURIComponent(message)}">💬 Message</a>` : ""}
+            <a class="btn" href="${googleLink(s)}" target="_blank" rel="noopener">G Maps</a>
+        </div>
+        ${!tracking ? "" : mine
+            ? s.status === "pending" && (s !== next || place)
+                ? `<button class="btn blue" data-act="first" data-id="${safe(s.id)}">Pehle yahan jao</button>` : ""
+            : `<button class="btn blue" data-act="goPlace">🧭 Yahan le chalo</button>`}
+        <button class="btn" style="background:#fff" data-act="closeSheet">Wapas</button>
+    `);
+}
+
+// ==========================================
+// SEARCH: DUKAN YA KOI BHI JAGAH
+// ==========================================
+
+let hits = [];
+
+function openSearch() {
+    openSheet(`
+        <h2>🔍 Kahan jaana hai?</h2>
+        <form class="find" id="findForm">
+            <input id="q" placeholder="Dukan, ID ya jagah ka naam" maxlength="80" autocomplete="off" aria-label="Search">
+            <button class="btn blue">Dhoondo</button>
+        </form>
+        <div id="hits"></div>
+        <button class="btn" style="background:#fff" data-act="closeSheet">Wapas</button>
+    `);
+    $("q").focus();
+}
+
+// Map par koi bhi jagah (OpenStreetMap). Sirf button dabane par poochho.
+async function findPlaces(q) {
+    const { lat, lng } = plan.start;
+    const url = "https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&countrycodes=in" +
+        `&viewbox=${lng - 0.5},${lat + 0.5},${lng + 0.5},${lat - 0.5}&q=${encodeURIComponent(q)}`;
+    const response = await fetch(url, { signal: AbortSignal.timeout(10000) });
+    if (!response.ok) throw new Error("Jagah nahi mili");
+    return (await response.json()).map(p => ({
+        name: p.name || p.display_name.split(",")[0],
+        address: p.display_name,
+        lat: Number(p.lat),
+        lng: Number(p.lon)
+    }));
+}
+
+async function search() {
+    const q = $("q").value.trim();
+    if (!q) return;
+    const box = $("hits");
+    box.innerHTML = `<p class="muted">⏳ Dhoondh rahe hain...</p>`;
+
+    // 28.45, 77.05 jaisa likha ho to wahi jagah
+    const point = q.match(/^(-?\d+\.\d+)[,\s]+(-?\d+\.\d+)$/);
+    let problem = "";
+    let shops = [];
+    let places = [];
+
+    if (point && Math.abs(point[1]) <= 90 && Math.abs(point[2]) <= 180) {
+        places = [{ name: "Chuni hui jagah", address: q, lat: Number(point[1]), lng: Number(point[2]) }];
+    } else {
+        const [a, b] = await Promise.allSettled([api("find", { q }), findPlaces(q)]);
+        if (a.status === "fulfilled") shops = a.value.found;
+        else problem = a.reason.code === "action" ? "Dukan ki search ke liye server update karna hai." : a.reason.message;
+        if (b.status === "fulfilled") places = b.value;
+    }
+    if (!box.isConnected) return;
+
+    // Apne route wali dukan ho to poori jaankari ke saath
+    hits = [...shops.map(s => plan.stops.find(x => x.id === s.id) || s), ...places];
+
+    const row = (p, i) => `
+        <button class="hit" data-act="hit" data-i="${i}">
+            <b>${i < shops.length ? "🏪" : "📍"} ${safe(p.name)}</b>
+            <div class="muted">${safe([p.id && `ID ${p.id}`, p.address].filter(Boolean).join(" · "))}</div>
+        </button>`;
+
+    box.innerHTML = (problem ? `<div class="warn">${safe(problem)}</div>` : "") +
+        (hits.map(row).join("") || `<p class="muted">Kuch nahi mila. Naam alag tarah se likh kar dekhein.</p>`) +
+        (places.length && !point ? `<p class="muted">Jagah ki jaankari © OpenStreetMap</p>` : "");
+}
+
+document.addEventListener("submit", event => {
+    if (event.target.id !== "findForm") return;
+    event.preventDefault();
+    $("q").blur();
+    search();
+});
+
+// ==========================================
+// POPAT: BOLO AUR SUNO
+// ==========================================
+
+const Hear = window.SpeechRecognition || window.webkitSpeechRecognition;
+const appCanHear = !!app && !!window.Capacitor.isPluginAvailable?.("SpeechRecognition");
+
+let popatRun = 0;        // badla = purani baatcheet band
+let popatOn = false;
+let hearing = null;
+
+function popatReady() {
+    return !!plan?.chat && (app ? appCanHear : !!Hear && !!window.speechSynthesis);
+}
+
+function popatShow(text) {
+    $("popatSay").textContent = text ? "🦜 " + text : "";
+    $("popatSay").hidden = !text;
+    $("popatBtn").classList.toggle("on", popatOn);
+}
+
+function popatStop() {
+    if (!popatOn) return;
+    popatOn = false;
+    popatRun++;
+    hearing?.abort();
+    hearing = null;
+    if (app) {
+        app.SpeechRecognition?.stop().catch(() => {});
+        app.TextToSpeech.stop().catch(() => {});
+    } else window.speechSynthesis?.cancel();
+    popatShow("");
+}
+
+// Ek baat suno. Kuch na bola = ""
+function listen() {
+    if (app) {
+        return Promise.race([
+            app.SpeechRecognition.start({ language: "hi-IN", maxResults: 1, partialResults: false, popup: false })
+                .then(r => r.matches?.[0] || "", () => ""),
+            new Promise(done => setTimeout(done, 15000, ""))
+        ]);
+    }
+
+    return new Promise((done, fail) => {
+        let heard = "";
+        hearing = new Hear();
+        hearing.lang = "hi-IN";
+        hearing.onresult = event => { heard = event.results[0][0].transcript; };
+        hearing.onerror = event => {
+            if (event.error === "not-allowed") fail(new Error("Mic band hai. Chrome ki settings mein Microphone Allow karein."));
+        };
+        hearing.onend = () => done(heard);
+        hearing.start();
+        // Mic atak jaye to hamesha intezaar na ho
+        const mic = hearing;
+        setTimeout(() => { mic.abort(); done(heard); }, 15000);
+    });
+}
+
+function popatSpeak(text) {
+    if (app) return app.TextToSpeech.speak({ text, lang: "hi-IN", pitch: 1.5, queueStrategy: 1 }).catch(() => {});
+
+    return new Promise(done => {
+        const line = new SpeechSynthesisUtterance(text);
+        line.lang = "hi-IN";
+        line.pitch = 1.6;
+        line.onend = line.onerror = done;
+        speechSynthesis.speak(line);
+        // Kuch phone mein onend nahi aata
+        setTimeout(done, 4000 + text.length * 130);
+    });
+}
+
+// Suno → jawab do → phir suno. Driver chup ho jaye to baat khatam.
+async function popat() {
+    if (popatOn) return popatStop();
+    popatOn = true;
+    const run = ++popatRun;
+    const live = () => run === popatRun;
+
+    try {
+        if (app) {
+            popatShow("...");
+            const allow = await app.SpeechRecognition.requestPermissions();
+            if (allow.speechRecognition !== "granted") throw new Error("Mic ki permission Allow karein.");
+        }
+
+        for (let first = true; live(); first = false) {
+            popatShow("Bolo, sun raha hoon...");
+            const text = await listen();
+            if (!live()) return;
+            if (!text && !first) break;
+
+            popatShow(text ? `"${text}"` : "Chalo, main hi kuch sunata hoon...");
+            const { reply } = await api("chat", { text });
+            if (!live()) return;
+
+            popatShow(reply);
+            await popatSpeak(reply);
+            if (!text) break;       // khud joke sunaya, ab chup
+        }
+        if (live()) popatStop();
+
+    } catch (error) {
+        if (!live()) return;
+        popatOn = false;
+        popatRun++;
+        popatShow(error.message);
+        setTimeout(() => { if (!popatOn) popatShow(""); }, 5000);
+    }
+}
+
 const actions = {
+    search: openSearch,
+    hit: data => openShop(hits[data.i]),
+    shop: data => openShop(plan.stops.find(s => s.id === data.id)),
+    photo() {
+        $("photo").firstElementChild.src = shown.image;
+        $("photo").hidden = false;
+    },
+    closePhoto() { $("photo").hidden = true; },
+    goPlace() {
+        place = { name: shown.name, address: shown.address || "", lat: shown.lat, lng: shown.lng };
+        closeSheet();
+        setFollow(true);
+        refresh();
+    },
+    endPlace() {
+        place = null;
+        setFollow(true);
+        refresh();
+    },
+    popat,
+    async forget() {
+        if (!confirm("Popat aapki saari purani baatein bhool jayega. Pakka?")) return;
+        try {
+            await api("chat", { forget: true });
+            alert("Popat sab bhool gaya.");
+        } catch (error) {
+            alert(error.message);
+        }
+    },
     start: begin,
     reload: () => open(),
     logout,
@@ -1140,9 +1441,13 @@ const actions = {
     closeSheet,
     confirm() {
         const value = id => Math.max(0, Number($(id).value) || 0);
-        setMark(sheetId, {
+        const mark = {
             status: "done", cash: value("cash"), upi: value("upi"), udhaar: value("udhaar")
-        });
+        };
+        // Khali ho to godown ka bhara hua bill waise hi rahe
+        if ($("bill").value.trim()) mark.bill = $("bill").value.trim();
+        if (value("amount")) mark.amount = value("amount");
+        setMark(sheetId, mark);
     },
     reason: data => setMark(sheetId, { status: data.status, reason: data.reason }),
     undo(data) {
@@ -1154,6 +1459,8 @@ const actions = {
     },
     first(data) {
         target = data.id;
+        place = null;
+        closeSheet();
         $("list").hidden = true;
         setFollow(true);
         refresh();

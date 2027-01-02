@@ -64,6 +64,9 @@ let keepDrivers = false;     // outlet ka driver haath se badla gaya
 let routeToken = 0;
 let routeLoading = false;
 let optimizePending = false;
+let orderFor = null;         // sirf in drivers ka order badlo; null = sabka
+let picked = null;           // admin ne jo driver chune; null = apne aap
+let crew = null;             // abhi wala batwara kin drivers mein hai
 let lastOsrmCall = 0;
 
 // Server wale plan ka haal
@@ -476,7 +479,10 @@ async function optimizeOrder(token) {
         // Maal gaadi mein ja chuka hai ya driver haath se chuna hai:
         // driver mat badlo, sirf order sudharo
         const starts = Array.from({ length: settings.drivers }, (_, d) => {
-            const last = driverStops(d).filter(o => o.done).pop();
+            // Godown par khada driver (ya jiski location band hai) godown se niklega
+            const loc = locations[d];
+            const away = loc && distance(loc, START_LOCATION) > NEAR_GODOWN_KM;
+            const last = away && driverStops(d).filter(o => o.done).pop();
             return last ? points.push(last) - 1 : 0;
         });
 
@@ -488,15 +494,24 @@ async function optimizeOrder(token) {
                 .filter(i => i > 0)
         );
 
-        routes = current.map((r, d) => orderStops(r, time, starts[d]));
+        routes = current.map((r, d) => orderFor && !orderFor.has(d)
+            ? r : orderStops(r, time, starts[d]));
 
     } else {
         const time = await timeMatrix(points, token);
         if (token !== routeToken) return;
 
-        routes = divideAreas(pending, settings.drivers)
-            .map(r => orderStops(r, time, 0));
+        const team = (crew || []).filter(d => d < settings.drivers);
+        if (!team.length) team.push(...Array(settings.drivers).keys());
+
+        routes = Array.from({ length: settings.drivers }, () => []);
+        divideAreas(pending, team.length).forEach((r, i) => {
+            routes[team[i]] = orderStops(r, time, 0);
+        });
     }
+
+    // Jin drivers ko nahi chhedna, unki poori list waisi hi rahe
+    const fixed = orderFor ? outlets.filter(o => !orderFor.has(o.driver)) : [];
 
     const ordered = [];
     routes.forEach((route, d) => route.forEach(i => {
@@ -513,6 +528,7 @@ async function optimizeOrder(token) {
         ...ordered,
         ...rest.filter(o => !o.done)
     ];
+    if (fixed.length) outlets = [...fixed, ...outlets.filter(o => !fixed.includes(o))];
 }
 
 // ==========================================
@@ -544,8 +560,14 @@ async function fetchLegs(points, token) {
     return legs;
 }
 
-async function buildRoute(optimize, note = "") {
+async function buildRoute(optimize, note = "", drivers = null) {
     const token = ++routeToken;
+
+    if (optimize) {
+        orderFor = !drivers || (optimizePending && !orderFor)
+            ? null
+            : new Set([...drivers, ...(optimizePending ? orderFor : [])]);
+    }
 
     optimizePending = optimizePending || optimize;
     if (optimize) cloud.dirty = true;
@@ -742,29 +764,103 @@ function makeOutlet(row, driver = 0) {
     return o;
 }
 
-function loadOutlets() {
-    const ids = parseIds();
-    if (!ids.length) return setStatus("Pehle Outlet IDs dalein.");
+// Plan save hokar drivers tak ja chuka hai
+function running() {
+    return !!cloud.id && outlets.length > 0;
+}
 
-    if (outlets.some(o => o.status !== "pending") && !confirm(
-        "Abhi wale plan par delivery chal rahi hai. Naya plan banana hai?"
-    )) return;
+// Chune hue drivers. Aaj ke chalte plan mein khaali drivers apne aap chune jate hain,
+// kal ka plan pada ho to sabhi.
+function pickedDrivers() {
+    const now = running() && cloud.id.slice(0, 8) === today().replace(/-/g, "");
+    return Array.from({ length: settings.drivers }, (_, d) => d)
+        .filter(d => picked ? picked.has(d) : !now || !pendingStops(d).length);
+}
 
+$("picks").addEventListener("click", event => {
+    const button = event.target.closest("[data-pick]");
+    if (!button) return;
+    const d = Number(button.dataset.pick);
+    picked = new Set(pickedDrivers());
+    if (!picked.delete(d)) picked.add(d);
+    render();
+});
+
+function readIds() {
     const found = [];
     const missing = [];
 
-    ids.forEach(id => {
+    parseIds().forEach(id => {
         const row = directory.get(id);
         const o = row && makeOutlet(row);
         if (o) found.push(o);
         else missing.push(id);
     });
+    return { found, missing };
+}
+
+// Naye order sirf chune hue drivers ko; baaki sabka route waisa hi rahe
+function addOutlets() {
+    if (!parseIds().length) return setStatus("Naye Outlet IDs dalein.");
+    const team = pickedDrivers();
+    if (!team.length) return setStatus("Driver chunein jise naye order dene hain.");
+
+    const { found, missing } = readIds();
+    const have = new Set(outlets.map(o => o.id));
+    const fresh = found.filter(o => !have.has(o.id));
+    const again = found.filter(o => have.has(o.id)).map(o => o.id);
+
+    const notes = [
+        again.length && `Pehle se plan mein hain: ${again.join(", ")} (Skip hui ho to Undo dabayein).`,
+        missing.length && `Nahi mili ya location khali: ${missing.join(", ")}.`
+    ].filter(Boolean).join(" ");
+
+    if (!fresh.length) return setStatus(notes);
+
+    const busy = team.filter(d => pendingStops(d).length);
+    if (busy.length && !confirm(
+        `${busy.map(driverName).join(", ")} ke paas abhi order baaki hain. ` +
+        "Naya maal lene unhe godown aana padega. Phir bhi inhe dena hai?"
+    )) return;
+
+    divideAreas(fresh, team.length).forEach((list, i) =>
+        list.forEach(n => { fresh[n - 1].driver = team[i]; }));
+
+    outlets = [...outlets, ...fresh];
+    crew = [...new Set([...(crew || []), ...team])];
+    picked = new Set(team);
+    activeDriver = null;
+    keepDrivers = true;
+    $("ids").value = "";
+
+    buildRoute(true, `${fresh.length} naye order jode. Ab Save karein. ${notes}`, team);
+    drawMap(true);
+}
+
+$("addBtn").addEventListener("click", addOutlets);
+
+function loadOutlets() {
+    if (!parseIds().length) return setStatus("Pehle Outlet IDs dalein.");
+    const team = pickedDrivers();
+    if (!team.length) return setStatus("Kam se kam ek driver chunein.");
+
+    const left = outlets.filter(o => o.status === "pending").length;
+    if (running() && !confirm(
+        "Naya plan save karne par abhi wala plan band ho jayega" +
+        (left ? ` aur uske ${left} baaki order drivers se hat jayenge` : "") +
+        ".\n\nChalte drivers ko chhede bina order dene hain to Cancel karke " +
+        "\"Chalte plan mein jodo\" dabayein.\n\nNaya plan banana hai?"
+    )) return;
+
+    const { found, missing } = readIds();
 
     if (!found.length) {
         return setStatus("Ye IDs Sheet mein nahi mili, ya unki location khali hai.");
     }
 
     outlets = found;
+    crew = team;
+    picked = new Set(team);
     returnLegs = [];
     locations = [];
     activeDriver = null;
@@ -783,9 +879,10 @@ $("findBtn").addEventListener("click", loadOutlets);
 function moveStop(id, d) {
     const o = outlets.find(x => x.id === id);
     if (!o) return;
+    const from = o.driver;
     o.driver = d;
     keepDrivers = true;
-    buildRoute(true, `${o.name} ab ${driverName(d)} ke paas hai. Save karna na bhoolein.`);
+    buildRoute(true, `${o.name} ab ${driverName(d)} ke paas hai. Save karna na bhoolein.`, [from, d]);
 }
 
 // ==========================================
@@ -820,8 +917,8 @@ $("settingsBox").addEventListener("change", event => {
 
     if (!event.target.value || !(value >= min && value <= max)) {
         problem = `${min} se ${max} ke beech number dalein.`;
-    } else if (key === "drivers" && outlets.some(o => o.status !== "pending")) {
-        problem = "Delivery shuru ho chuki hai, ab drivers ki ginti nahi badal sakte.";
+    } else if (key === "drivers" && running() && outlets.some(o => o.driver >= value)) {
+        problem = "In drivers ke paas abhi order hain, ginti kam nahi ho sakti. Badha sakte hain.";
     }
 
     if (problem) {
@@ -836,7 +933,15 @@ $("settingsBox").addEventListener("change", event => {
 
     if (key === "drivers") {
         activeDriver = null;
+        picked = null;
+        if (!running()) crew = null;
         fillPeople();
+    }
+
+    // Chalte plan mein kisi ka route apne aap na badle
+    if (running()) {
+        if (key === "stopMin" || key === "speed") cloud.dirty = true;
+        return render();
     }
     if (key === "drivers" || key === "extra") keepDrivers = false;
     if (outlets.length) buildRoute(true);
@@ -956,6 +1061,8 @@ async function savePlan() {
         cloud.savedAt = state.plan.savedAt;
         cloud.error = "";
         cloud.dirty = token !== routeToken;
+        picked = null;
+        $("ids").value = "";
         setStatus("✅ Save ho gaya. Drivers ko ab ye route dikhega.");
     } catch (error) {
         setStatus("❌ " + error.message);
@@ -963,6 +1070,13 @@ async function savePlan() {
 
     cloud.busy = false;
     render();
+}
+
+// Plan banne se pehle ki purani location kaam ki nahi
+function freshLocations(plan) {
+    const t = plan.id.match(/^(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)$/);
+    const made = t ? Date.parse(`${t[1]}-${t[2]}-${t[3]}T${t[4]}:${t[5]}:${t[6]}+05:30`) : 0;
+    return plan.drivers.map(d => d.loc && d.loc.at >= made ? d.loc : null);
 }
 
 // Server ka poora plan screen par lao
@@ -976,7 +1090,9 @@ function usePlan(plan, now) {
 
     outlets = plan.drivers.flatMap((driver, d) =>
         driver.stops.map(s => makeOutlet(s, d)).filter(Boolean));
-    locations = plan.drivers.map(d => d.loc);
+    locations = freshLocations(plan);
+    crew = plan.drivers.flatMap((x, d) => x.stops.length ? [d] : []);
+    picked = null;
     returnLegs = [];
     activeDriver = null;
     keepDrivers = true;
@@ -985,7 +1101,7 @@ function usePlan(plan, now) {
     Object.assign(cloud, {
         id: plan.id, rev: plan.rev, savedAt: plan.savedAt, dirty: false, error: ""
     });
-    $("ids").value = outlets.map(o => o.id).join(", ");
+    $("ids").value = "";
 
     showTab("live");
     buildRoute(false);
@@ -1014,7 +1130,7 @@ async function poll() {
         }
 
         clockGap = now - Date.now();
-        locations = plan.drivers.map(d => d.loc);
+        locations = freshLocations(plan);
 
         const fresh = new Map(
             plan.drivers.flatMap(d => d.stops.map(s => [s.id, s]))
@@ -1505,7 +1621,19 @@ function render() {
     const all = Array.from({ length: settings.drivers }, (_, d) => d);
     const wait = `<p class="muted">⏳ Batwara aur rasta ban raha hai...</p>`;
 
-    $("findBtn").disabled = routeLoading || cloud.busy;
+    $("findBtn").disabled = $("addBtn").disabled = routeLoading || cloud.busy;
+    $("addBtn").hidden = !running();
+    $("findBtn").textContent = running() ? "Naya plan shuru karo" : "Drivers mein baanto";
+    $("findBtn").classList.toggle("blue", !running());
+    $("idsLabel").textContent = running() ? "1. Naye Outlet IDs dalein" : "1. Outlet IDs dalein";
+
+    const chosen = pickedDrivers();
+    $("picks").innerHTML = all.map(d => {
+        const left = running() ? pendingStops(d).length : 0;
+        return `<button class="pick ${chosen.includes(d) ? "on" : ""}" data-pick="${d}"
+            aria-pressed="${chosen.includes(d)}">${chosen.includes(d) ? "✓ " : ""}${safe(driverName(d))}${
+            running() ? (left ? ` · ${left} baaki` : " · khaali") : ""}</button>`;
+    }).join("");
 
     $("chips").innerHTML = outlets.length && !routeLoading ? [
         `<button class="chip ${activeDriver === null ? "" : "off"}" data-chip="">Sabhi</button>`,
@@ -1600,6 +1728,9 @@ document.querySelector("aside").addEventListener("click", event => {
     else if (act === "export") exportData(button);
     else if (act === "send") sendLink(Number(driver));
     else if (act === "redo") {
+        if (locations.some(Boolean) && !confirm(
+            "Kuch drivers nikal chuke hain. Dobara baantne se unka route bhi badlega. Pakka?"
+        )) return;
         keepDrivers = false;
         buildRoute(true);
     } else setStop(id, act);

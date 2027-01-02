@@ -19,6 +19,9 @@ const STATUS_TEXT = { pending: "Baaki", done: "Delivered", skipped: "Skip", canc
 
 const $ = id => document.getElementById(id);
 
+// Android app ke andar chal raha ho to phone ke apne features
+const app = window.Capacitor?.isNativePlatform?.() ? window.Capacitor.Plugins : null;
+
 // ==========================================
 // PHONE MEIN SAVE
 // ==========================================
@@ -118,12 +121,20 @@ async function api(action, data = {}) {
     let json;
     try {
         // text/plain: Apps Script ke saath browser ko yahi chalta hai
-        const response = await fetch(window.API_URL, {
-            method: "POST",
-            headers: { "Content-Type": "text/plain;charset=utf-8" },
-            body: JSON.stringify({ action, pin, device, ...data })
-        });
-        json = await response.json();
+        const headers = { "Content-Type": "text/plain;charset=utf-8" };
+        const body = JSON.stringify({ action, pin, device, ...data });
+
+        if (app) {
+            // Screen band ho to Android web wali request rok deta hai, ye nahi rukti
+            const { data: answer } = await app.CapacitorHttp.request({
+                url: window.API_URL, method: "POST", headers, data: body,
+                connectTimeout: 20000, readTimeout: 40000
+            });
+            json = typeof answer === "string" ? JSON.parse(answer) : answer;
+        } else {
+            const response = await fetch(window.API_URL, { method: "POST", headers, body });
+            json = await response.json();
+        }
     } catch (e) {
         const error = new Error("Internet nahi mil raha.");
         error.code = "network";
@@ -245,6 +256,7 @@ async function logout() {
     try {
         await api("loc", { stop: true });
     } catch (e) { /* net na ho to bhi logout */ }
+    await stopGps();
 
     ["pin", "plan", "planPin"].forEach(k => localStorage.removeItem("drv2_" + k));
     location.reload();
@@ -304,8 +316,11 @@ async function sync() {
     if (!offline && Object.keys(outbox).length) sync();
 }
 
+let lastSend = 0;
+
 async function sendLocation() {
     if (!tracking || !plan) return;
+    lastSend = Date.now();
 
     const list = pending();
 
@@ -314,6 +329,7 @@ async function sendLocation() {
         try {
             await api("loc", { stop: true });
             tracking = false;
+            stopGps();
             drawCard();
             drawTurn();
         } catch (e) { /* agli baar */ }
@@ -759,7 +775,17 @@ function nextTurn() {
 }
 
 function speak(text) {
-    if (!voiceOn || !window.speechSynthesis) return;
+    if (!voiceOn) return;
+
+    if (app) {
+        app.TextToSpeech.stop()
+            .catch(() => {})
+            .then(() => text && app.TextToSpeech.speak({ text, lang: "hi-IN" }))
+            .catch(error => console.warn("Awaaz:", error));
+        return;
+    }
+
+    if (!window.speechSynthesis) return;
     speechSynthesis.cancel();
     const line = new SpeechSynthesisUtterance(text);
     line.lang = "hi-IN";
@@ -822,8 +848,32 @@ function drawTurn() {
 
 let watch = null;
 
-function startGps() {
+async function startGps() {
     if (watch !== null) return;
+
+    if (app) {
+        watch = "";
+
+        // Driver ko dikhta rahe ki location chalu hai
+        await app.LocalNotifications.requestPermissions().catch(() => {});
+
+        watch = await app.BackgroundGeolocation.addWatcher({
+            backgroundTitle: "Delivery chalu hai",
+            backgroundMessage: "Aapki location godown ko dikh rahi hai",
+            requestPermissions: true,
+            stale: false,
+            distanceFilter: 0
+        }, (spot, error) => {
+            if (error) {
+                gpsError = error.code === "NOT_AUTHORIZED"
+                    ? "📍 Location band hai. Phone ki settings mein is app ko Location Allow karein."
+                    : "📍 GPS signal nahi mil raha.";
+                return showNotice();
+            }
+            if (spot) onGps({ coords: { ...spot, heading: spot.bearing } });
+        });
+        return;
+    }
 
     if (!navigator.geolocation) {
         gpsError = "Is phone mein GPS nahi mil raha.";
@@ -836,6 +886,15 @@ function startGps() {
             : "📍 GPS signal nahi mil raha.";
         showNotice();
     }, { enableHighAccuracy: true, maximumAge: 2000, timeout: 30000 });
+}
+
+// Kaam khatam: location sach mein band
+async function stopGps() {
+    const id = watch;
+    watch = null;
+    if (id === null) return;
+    if (app) await app.BackgroundGeolocation.removeWatcher({ id }).catch(() => {});
+    else navigator.geolocation.clearWatch(id);
 }
 
 function onGps({ coords }) {
@@ -857,6 +916,9 @@ function onGps({ coords }) {
     const onRoad = nav && !nav.leg.approx && nav.off < OFF_ROUTE_KM;
     if (onRoad) bearing = nav.road;
     else if (me.heading != null && me.speed > 1.5) bearing = me.heading;
+
+    // Screen band ho to timer ruk sakta hai, isliye yahan se bhi bhejo
+    if (Date.now() - lastSend > LOC_MS) sendLocation();
 
     // Raste par ho to gaadi sadak par hi dikhao
     const at = onRoad && nav.off < 0.03 ? nav.p : me;
@@ -896,7 +958,8 @@ function onGps({ coords }) {
 
 async function keepAwake() {
     try {
-        await navigator.wakeLock?.request("screen");
+        if (app) await app.KeepAwake.keepAwake();
+        else await navigator.wakeLock?.request("screen");
     } catch (e) { /* battery saver */ }
 }
 
@@ -1085,6 +1148,7 @@ const actions = {
     undo(data) {
         if (confirm("Is dukan ko wapas baaki mein dalna hai? Iska payment bhi hat jayega.")) {
             tracking = true;
+            startGps();
             setMark(data.id, { status: "pending" });
         }
     },
@@ -1106,6 +1170,7 @@ const actions = {
         store("voice", voiceOn);
         $("voiceBtn").textContent = voiceOn ? "🔊" : "🔇";
         if (voiceOn) speak("आवाज़ चालू है");
+        else if (app) app.TextToSpeech.stop().catch(() => {});
         else window.speechSynthesis?.cancel();
     }
 };
@@ -1135,3 +1200,6 @@ $("login").addEventListener("submit", async event => {
 
 $("voiceBtn").textContent = voiceOn ? "🔊" : "🔇";
 open();
+
+// Ek baar khulne ke baad page bina net ke bhi khule
+navigator.serviceWorker?.register("sw.js").catch(() => {});

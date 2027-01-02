@@ -155,7 +155,9 @@ async function api(action, data = {}) {
 // ==========================================
 
 function usePlan(fresh) {
-    const changed = plan && (fresh.id !== plan.id || fresh.rev !== plan.rev);
+    // Kisi aur driver ka route badla ho to is driver ko mat batao
+    const ids = p => p.stops.map(s => s.id).sort().join();
+    const changed = plan && (fresh.id !== plan.id || ids(fresh) !== ids(plan));
     plan = fresh;
 
     // Jo server tak nahi pahuncha wo phone wala hi sahi hai
@@ -297,7 +299,16 @@ async function sync() {
         if (usePlan(fresh) && started) {
             notify("Godown ne aapka route badla hai.", "गोदाम ने आपका रूट बदला है");
         }
+        // Kaam khatam hone ke baad naye order aaye: driver phir se Shuru kare
+        if (started && !tracking && pending().length) {
+            started = false;
+            place = null;
+            closeSheet();
+            $("list").hidden = true;
+        }
+
         if (started) refresh();
+        else if (plan.stops.length && $("ready").hidden && $("login").hidden) showReady();
         else if (!$("ready").hidden) showReady();
 
     } catch (error) {
@@ -354,7 +365,11 @@ async function sendLocation() {
     }
 }
 
-setInterval(sendLocation, LOC_MS);
+setInterval(() => {
+    sendLocation();
+    // Khaali baithe driver ko naya route apne aap dikhe
+    if (pin && plan && !tracking && document.visibilityState === "visible") sync();
+}, LOC_MS);
 addEventListener("online", () => sync());
 document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== "visible") return;

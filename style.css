@@ -71,7 +71,10 @@ nav button.on { color: var(--blue); border-color: var(--blue); }
 nav i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--red); margin-left: 5px; }
 
 label { display: block; font-weight: 600; margin-bottom: 7px; }
-#findBtn { margin-top: 8px; }
+#findBtn, #addBtn { margin-top: 10px; }
+#picks { display: flex; flex-wrap: wrap; gap: 6px; }
+.pick { border: 1px solid #d3d9e5; border-radius: 20px; padding: 6px 12px; font-size: 13px; color: var(--muted); }
+.pick.on { background: var(--blue); border-color: var(--blue); color: #fff; font-weight: 600; }
 details { margin-top: 12px; }
 summary { cursor: pointer; font-weight: 600; padding: 6px 0; }
 .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 6px; }

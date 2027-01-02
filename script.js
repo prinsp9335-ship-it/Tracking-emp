@@ -714,6 +714,8 @@ function applyStatus(o, s) {
     o.upi = s.upi || 0;
     o.udhaar = s.udhaar || 0;
     o.time = s.time || "";
+    if (s.bill !== undefined) o.bill = s.bill;
+    if (s.amount !== undefined) o.amount = s.amount;
 }
 
 function makeOutlet(row, driver = 0) {
@@ -732,6 +734,8 @@ function makeOutlet(row, driver = 0) {
         name: row.name || "Unnamed Outlet",
         address: row.address || "",
         phone: row.phone || "",
+        image: row.image || directory.get(row.id)?.image || "",
+        bill: "", amount: 0,
         lat, lng, driver, no: 0, leg: null
     };
     applyStatus(o, { status: "pending", ...row });
@@ -928,8 +932,8 @@ async function savePlan() {
             speed: settings.speed,
             drivers: Array.from({ length: settings.drivers }, (_, d) => ({
                 name: driverName(d),
-                stops: driverStops(d).map(({ id, name, address, phone, lat, lng }) =>
-                    ({ id, name, address, phone, lat, lng }))
+                stops: driverStops(d).map(({ id, name, address, phone, lat, lng, image, bill, amount }) =>
+                    ({ id, name, address, phone, lat, lng, image, bill, amount }))
             }))
         }
     };
@@ -1115,6 +1119,7 @@ function checkAlerts(sound) {
     $("alerts").innerHTML = list
         .map(a => `<div class="alert">⚠️ ${safe(a.text)}</div>`).join("");
     $("alertDot").hidden = !list.length;
+    $("panelBtn").classList.toggle("alarm", list.length > 0);
     document.title = (list.length ? `(${list.length}) ` : "") + "Delivery Control";
 
     list.filter(a => sound && !alerted.has(a.key)).forEach(a => {
@@ -1260,8 +1265,9 @@ function stopHtml(o) {
                 o.done ? "#128a52" : o.skipped ? "#98a2b3" : driverColor(o.driver)
             }">${o.no}</span>
             <div>
-                <b>${safe(o.name)}</b>
+                <button class="name" data-act="shop" data-id="${safe(o.id)}">${safe(o.name)}</button>
                 <div class="muted">ID ${safe(o.id)}${o.leg ? ` · ${legText(o)}` : ""}</div>
+                ${billText(o) ? `<div class="muted">🧾 ${safe(billText(o))}</div>` : ""}
                 ${o.status === "pending" ? "" : `
                     <span class="tag ${o.status}">${STATUS_TEXT[o.status]}</span>
                     <span class="muted">${safe([o.time, o.reason, paid].filter(Boolean).join(" · "))}</span>
@@ -1281,6 +1287,176 @@ function stopHtml(o) {
         </div>
     `;
 }
+
+// ==========================================
+// DUKAN KI DETAIL + BILL
+// ==========================================
+
+function billText(o) {
+    return [o.bill && `Bill ${o.bill}`, o.amount && rupees(o.amount)].filter(Boolean).join(" · ");
+}
+
+let shopId = null;
+
+function openShop(id) {
+    const o = outlets.find(x => x.id === id);
+    if (!o) return;
+    shopId = id;
+
+    const phone = o.phone.replace(/[^\d+]/g, "");
+    const paid = [["Cash", o.cash], ["UPI", o.upi], ["Udhaar", o.udhaar]]
+        .filter(x => x[1]).map(x => `${x[0]} ${rupees(x[1])}`).join(", ");
+
+    $("shopBox").innerHTML = `
+        ${/^https:\/\//.test(o.image) ? `
+            <button class="shop-photo" data-photo="1" aria-label="Photo badi karo">
+                <img src="${safe(o.image)}" alt="Dukan ki photo" referrerpolicy="no-referrer"
+                    onerror="this.parentNode.remove()">
+            </button>` : ""}
+        <h2>${safe(o.name)}</h2>
+        <span class="tag ${o.status}">${STATUS_TEXT[o.status]}</span>
+        <span class="muted">${safe(driverName(o.driver))} · ID ${safe(o.id)}</span>
+        <div class="muted">${safe(o.address)}</div>
+        ${phone ? `<div><a href="tel:${phone}">📞 ${safe(o.phone)}</a></div>` : ""}
+        ${o.status === "pending" ? "" :
+            `<div>${safe([o.time, o.reason, paid].filter(Boolean).join(" · "))}</div>`}
+        <form id="billForm">
+            <label>🧾 Bill (zaroori nahi)</label>
+            <div class="grid">
+                <input id="billNo" placeholder="Bill number" maxlength="40" value="${safe(o.bill)}">
+                <input id="billAmount" type="number" min="0" step="any" placeholder="Amount ₹" value="${o.amount || ""}">
+            </div>
+            <button class="btn blue">Bill save karo</button>
+        </form>
+        <button class="btn" data-close="1">Band karo</button>
+    `;
+    $("shop").hidden = false;
+}
+
+function closeShop() {
+    $("shop").hidden = true;
+    shopId = null;
+}
+
+$("shop").addEventListener("click", event => {
+    if (event.target.closest("[data-photo]")) {
+        $("photo").firstElementChild.src = outlets.find(o => o.id === shopId).image;
+        $("photo").hidden = false;
+    } else if (event.target === $("shop") || event.target.closest("[data-close]")) closeShop();
+});
+
+$("photo").addEventListener("click", () => { $("photo").hidden = true; });
+
+document.addEventListener("keydown", event => {
+    if (event.key !== "Escape") return;
+    if (!$("photo").hidden) $("photo").hidden = true;
+    else closeShop();
+});
+
+$("shop").addEventListener("submit", async event => {
+    event.preventDefault();
+    const o = outlets.find(x => x.id === shopId);
+    if (!o) return closeShop();
+
+    const was = { bill: o.bill, amount: o.amount };
+    o.bill = $("billNo").value.trim();
+    o.amount = Math.max(0, Number($("billAmount").value) || 0);
+    closeShop();
+    render();
+
+    // Plan abhi save nahi hua to bill bhi plan ke saath hi jayega
+    if (!cloud.id) return setStatus("Bill likh liya. Plan Save karte hi pakka ho jayega.");
+
+    cloud.change++;
+    try {
+        const { saved } = await api("bill", {
+            planId: cloud.id, id: o.id, bill: o.bill, amount: o.amount
+        });
+        setStatus(saved ? "✅ Bill save ho gaya." : "Bill likh liya. Plan Save karte hi pakka ho jayega.");
+    } catch (error) {
+        Object.assign(o, was);
+        render();
+        setStatus("❌ Bill save nahi hua: " + oldServer(error));
+    }
+    cloud.change++;
+});
+
+// ==========================================
+// EXPORT (EXCEL MEIN KHULNE WALI FILE)
+// ==========================================
+
+function oldServer(error) {
+    return error.code === "action"
+        ? "Apps Script mein naya Code.gs daal kar New version deploy karein."
+        : error.message;
+}
+
+function today(first = false) {
+    const t = new Date();
+    return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, "0")}-` +
+        (first ? "01" : String(t.getDate()).padStart(2, "0"));
+}
+
+const range = { from: today(true), to: today() };
+
+function csvCell(value) {
+    if (typeof value === "number") return String(value);
+    // Excel kisi naam ko formula na samjhe
+    const cell = /^[=+\-@\t\r]/.test(value) ? "'" + value : value;
+    return `"${cell.replace(/"/g, '""')}"`;
+}
+
+function makeCsv(head, rows) {
+    const at = name => head.indexOf(name);
+    const order = ["Driver Name", "No", "Outlet Id", "Outlet", "Address", "Phone", "Status", "Reason",
+        "Bill No", "Amount", "Cash", "UPI", "Udhaar", "Time"];
+
+    const lines = rows.map(r => {
+        const day = r[at("Plan")];
+        return [
+            `${day.slice(0, 4)}-${day.slice(4, 6)}-${day.slice(6, 8)}`,
+            ...order.map(name => {
+                const value = r[at(name)];
+                if (name === "Status") return STATUS_TEXT[value] || value;
+                // 12 number ka phone Excel mein 9.1E+11 ban jata hai
+                if (name === "Phone") return String(value).replace(/\D/g, "").replace(/^(91|0)(?=\d{10}$)/, "");
+                return value;
+            })
+        ];
+    });
+
+    const titles = ["Date", ...order.map(n => n === "Amount" ? "Bill Amount" : n === "Driver Name" ? "Driver" : n)];
+    // Shuru ka nishaan: Hindi naam Excel mein sahi dikhein
+    return "\ufeff" + [titles, ...lines].map(l => l.map(csvCell).join(",")).join("\r\n");
+}
+
+async function exportData(button) {
+    if (!range.from || !range.to || range.from > range.to) return setStatus("Tareekh sahi chunein.");
+    button.disabled = true;
+
+    try {
+        const { head, rows } = await api("export", {
+            from: range.from.replace(/-/g, ""), to: range.to.replace(/-/g, "")
+        });
+        if (!rows.length) setStatus("In tareekhon mein koi data nahi mila.");
+        else {
+            const link = document.createElement("a");
+            link.href = URL.createObjectURL(new Blob([makeCsv(head, rows)], { type: "text/csv;charset=utf-8" }));
+            link.download = `delivery_${range.from}_se_${range.to}.csv`;
+            link.click();
+            setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+            setStatus(`✅ ${rows.length} delivery ka data download ho gaya.`);
+        }
+    } catch (error) {
+        setStatus("❌ " + oldServer(error));
+    }
+    button.disabled = false;
+}
+
+$("tab-report").addEventListener("change", event => {
+    const key = event.target.dataset.range;
+    if (key) range[key] = event.target.value;
+});
 
 function reportText() {
     const lines = [`📋 *Delivery Report* (${cloud.savedAt})`];
@@ -1352,9 +1528,17 @@ function render() {
         : all.map(d => cardHtml(d, true)).join("") +
           `<p class="muted">Har minute apne aap update hota hai. Alert ke liye page khula rakhein.</p>`;
 
-    if (currentTab === "report") {
+    // Tareekh chunte waqt box na badle
+    if (currentTab === "report" && !document.activeElement?.dataset.range) {
         const { text, sum } = reportText();
-        $("tab-report").innerHTML = !cloud.id
+        $("tab-report").innerHTML = `
+            <label>📤 Data export (Excel)</label>
+            <div class="grid">
+                <div><small>Kab se</small><input type="date" data-range="from" value="${range.from}" aria-label="Kab se"></div>
+                <div><small>Kab tak</small><input type="date" data-range="to" value="${range.to}" aria-label="Kab tak"></div>
+            </div>
+            <button class="btn" style="margin:8px 0 18px" data-act="export">⬇ Saara data download karo</button>
+        ` + (!cloud.id
             ? `<p class="muted">Plan save karne ke baad report yahan banegi.</p>`
             : `
                 <div class="totals">
@@ -1367,7 +1551,7 @@ function render() {
                 </div>
                 <button class="btn blue" data-act="copy">📋 Report copy karo</button>
                 <pre>${safe(text)}</pre>
-            `;
+            `);
     }
 
     // Likhte waqt box na badle
@@ -1412,6 +1596,8 @@ document.querySelector("aside").addEventListener("click", event => {
     if (act === "select") selectDriver(Number(driver));
     else if (act === "save") savePlan();
     else if (act === "copy") copyReport();
+    else if (act === "shop") openShop(id);
+    else if (act === "export") exportData(button);
     else if (act === "send") sendLink(Number(driver));
     else if (act === "redo") {
         keepDrivers = false;
@@ -1710,10 +1896,7 @@ function drawMap(fit = false) {
     shown.forEach(o => {
         const marker = L.marker([o.lat, o.lng], { icon: makePin(o), riseOnHover: true })
             .addTo(markerLayer)
-            .bindPopup(
-                `<b>${o.no}. ${safe(o.name)}</b><br>${safe(driverName(o.driver))}` +
-                ` · ${STATUS_TEXT[o.status]}<br>ID ${safe(o.id)}<br>${safe(o.address)}`
-            );
+            .on("click", () => openShop(o.id));
         outletMarkers.push(marker);
     });
 
@@ -1746,8 +1929,24 @@ function drawMap(fit = false) {
 }
 
 // ==========================================
+// PANEL ANDAR-BAHAR
+// ==========================================
+
+function setPanel(hidden) {
+    $("app").classList.toggle("wide", hidden);
+    $("panelBtn").textContent = hidden ? "▶" : "◀";
+    localStorage.setItem("outlet_route_panel", hidden ? "hidden" : "");
+    map?.invalidateSize(false);
+    scheduleLabelPlacement();
+}
+
+$("panelBtn").addEventListener("click", () => setPanel(!$("app").classList.contains("wide")));
+
+// ==========================================
 // START
 // ==========================================
+
+setPanel(localStorage.getItem("outlet_route_panel") === "hidden");
 
 loadSettings();
 renderSettings();
